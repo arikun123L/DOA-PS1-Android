@@ -26,6 +26,7 @@ class RetroBridge {
     native void loadState(int slot);
     native int takeFrameCount();
     native void stop();
+    native void setCheats(String[] codes);
 
     void setVolume(int percent) {
         volume = Math.max(0, Math.min(100, percent)) / 100f;
