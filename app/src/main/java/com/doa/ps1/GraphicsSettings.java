@@ -97,6 +97,11 @@ final class GraphicsSettings {
             applier.set(KEYS[i], value);
         }
         applier.set("swanstation_Display_AspectRatio", aspectName(c));
+        // Mode tekstur memakai core Beetle, opsi widescreen-nya terpisah
+        applier.set("beetle_psx_hw_widescreen_hack", isWidescreen(c) ? "enabled" : "disabled");
+        if (isWidescreen(c)) {
+            applier.set("beetle_psx_hw_widescreen_hack_aspect_ratio", aspectName(c));
+        }
     }
 
     static void show(Activity a, Applier applier, Runnable onChanged) {
