@@ -261,6 +261,7 @@ public class MainActivity extends Activity {
         status.setText("Memeriksa folder...");
         new Thread(() -> {
             try {
+                Backup.restore(this, tree);
                 File game = GameImporter.run(getContentResolver(), tree, getFilesDir(),
                         msg -> runOnUiThread(() -> status.setText(msg)));
                 prefs().edit().putString(KEY_GAME, game.getAbsolutePath()).apply();
@@ -384,6 +385,7 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         DoaLog.saveAsync(this);
+        Backup.exportAsync(this);
         String game = prefs().getString(KEY_GAME, null);
         if (game != null) Textures.autoSync(this, new File(game));
     }
