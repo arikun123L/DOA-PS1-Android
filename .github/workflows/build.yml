@@ -66,10 +66,10 @@ jobs:
           TC="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$TC/aarch64-linux-android24-clang" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
             -o app/src/main/jniLibs/arm64-v8a/libretro_bridge.so -Ijni jni/retro_bridge.c jni/vk_video.c \
-            -llog -landroid -ldl -lEGL -lGLESv3 -lvulkan
+            -llog -landroid -ldl -lEGL -lGLESv3 -lvulkan -lz
           "$TC/armv7a-linux-androideabi24-clang" -shared -fPIC -O2 \
             -o app/src/main/jniLibs/armeabi-v7a/libretro_bridge.so -Ijni jni/retro_bridge.c jni/vk_video.c \
-            -llog -landroid -ldl -lEGL -lGLESv3 -lvulkan
+            -llog -landroid -ldl -lEGL -lGLESv3 -lvulkan -lz
           ls -lh app/src/main/jniLibs/*/libretro_bridge.so
 
       - name: Generate Android project config
