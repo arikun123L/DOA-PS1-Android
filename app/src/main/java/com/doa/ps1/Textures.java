@@ -53,6 +53,11 @@ final class Textures {
         boolean replace = prefs(c).getBoolean("replace", true);
         bridge.setOption("beetle_psx_hw_renderer", "hardware_vk");
         bridge.setOption("beetle_psx_hw_internal_resolution", "2x");
+        // Tinggi gambar ditentukan eksplisit (NTSC dan PAL)
+        bridge.setOption("beetle_psx_hw_initial_scanline", "0");
+        bridge.setOption("beetle_psx_hw_last_scanline", "239");
+        bridge.setOption("beetle_psx_hw_initial_scanline_pal", "0");
+        bridge.setOption("beetle_psx_hw_last_scanline_pal", "287");
         bridge.setOption("beetle_psx_hw_use_mednafen_memcard0_method", "mednafen");
         bridge.setOption("beetle_psx_hw_track_textures", onOff(dump || replace));
         bridge.setOption("beetle_psx_hw_dump_textures", onOff(dump));
