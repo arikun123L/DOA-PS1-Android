@@ -6,248 +6,334 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <jni.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "DOA-PS1", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "DOA-PS1", __VA_ARGS__)
 
-#define RETRO_ENVIRONMENT_GET_CAN_DUPE 3
-#define RETRO_ENVIRONMENT_SET_MESSAGE 6
-#define RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY 9
-#define RETRO_ENVIRONMENT_SET_PIXEL_FORMAT 10
-#define RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS 11
-#define RETRO_ENVIRONMENT_GET_VARIABLE 15
-#define RETRO_ENVIRONMENT_SET_VARIABLES 16
-#define RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE 17
-#define RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME 18
-#define RETRO_ENVIRONMENT_GET_LOG_INTERFACE 27
-#define RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY 31
-#define RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO 32
-#define RETRO_ENVIRONMENT_SET_GEOMETRY 37
-#define RETRO_ENVIRONMENT_GET_LANGUAGE 39
-#define RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION 52
+#define HW_CONTEXT_GLES3 4
+#define HW_FRAME_VALID ((const void *)-1)
 
-#define RETRO_PIXEL_FORMAT_0RGB1555 0
-#define RETRO_PIXEL_FORMAT_XRGB8888 1
-#define RETRO_PIXEL_FORMAT_RGB565   2
+struct game_geometry { unsigned base_width, base_height, max_width, max_height; float aspect_ratio; };
+struct system_timing { double fps, sample_rate; };
+struct av_info_t { struct game_geometry geometry; struct system_timing timing; };
+struct game_info_t { const char *path; const void *data; size_t size; const char *meta; };
+struct message_t { const char *msg; unsigned frames; };
+struct variable_t { const char *key; const char *value; };
+struct log_cb_t { void (*log)(int level, const char *fmt, ...); };
 
-#define RETRO_DEVICE_JOYPAD 1
-#define RETRO_DEVICE_ID_JOYPAD_MASK 256
-
-struct retro_game_geometry {
-    unsigned base_width;
-    unsigned base_height;
-    unsigned max_width;
-    unsigned max_height;
-    float aspect_ratio;
+typedef void (*proc_t)(void);
+struct hw_render_t {
+    int context_type;
+    void (*context_reset)(void);
+    uintptr_t (*get_current_framebuffer)(void);
+    proc_t (*get_proc_address)(const char *sym);
+    bool depth, stencil, bottom_left_origin;
+    unsigned version_major, version_minor;
+    bool cache_context;
+    void (*context_destroy)(void);
+    bool debug_context;
 };
 
-struct retro_system_timing {
-    double fps;
-    double sample_rate;
-};
+typedef bool (*env_cb_t)(unsigned, void *);
+typedef void (*video_cb_t)(const void *, unsigned, unsigned, size_t);
+typedef void (*audio_cb_t)(int16_t, int16_t);
+typedef size_t (*audio_batch_cb_t)(const int16_t *, size_t);
+typedef void (*poll_cb_t)(void);
+typedef int16_t (*state_cb_t)(unsigned, unsigned, unsigned, unsigned);
 
-struct retro_system_av_info {
-    struct retro_game_geometry geometry;
-    struct retro_system_timing timing;
-};
-
-struct retro_game_info {
-    const char *path;
-    const void *data;
-    size_t size;
-    const char *meta;
-};
-
-struct retro_message {
-    const char *msg;
-    unsigned frames;
-};
-
-typedef bool (*retro_environment_t)(unsigned cmd, void *data);
-typedef void (*retro_video_refresh_t)(const void *data, unsigned width, unsigned height, size_t pitch);
-typedef void (*retro_audio_sample_t)(int16_t left, int16_t right);
-typedef size_t (*retro_audio_sample_batch_t)(const int16_t *data, size_t frames);
-typedef void (*retro_input_poll_t)(void);
-typedef int16_t (*retro_input_state_t)(unsigned port, unsigned device, unsigned index, unsigned id);
-
-static void *g_core = NULL;
-static void (*fn_set_env)(retro_environment_t);
-static void (*fn_set_video)(retro_video_refresh_t);
-static void (*fn_set_audio)(retro_audio_sample_t);
-static void (*fn_set_audio_batch)(retro_audio_sample_batch_t);
-static void (*fn_set_input_poll)(retro_input_poll_t);
-static void (*fn_set_input_state)(retro_input_state_t);
+static void *g_core;
+static void (*fn_set_env)(env_cb_t);
+static void (*fn_set_video)(video_cb_t);
+static void (*fn_set_audio)(audio_cb_t);
+static void (*fn_set_audio_batch)(audio_batch_cb_t);
+static void (*fn_set_input_poll)(poll_cb_t);
+static void (*fn_set_input_state)(state_cb_t);
 static void (*fn_init)(void);
 static void (*fn_deinit)(void);
-static void (*fn_get_av_info)(struct retro_system_av_info *);
-static bool (*fn_load_game)(const struct retro_game_info *);
+static void (*fn_get_av_info)(struct av_info_t *);
+static bool (*fn_load_game)(const struct game_info_t *);
 static void (*fn_unload_game)(void);
 static void (*fn_run)(void);
 static void (*fn_reset)(void);
 static size_t (*fn_serialize_size)(void);
-static bool (*fn_serialize)(void *data, size_t size);
-static bool (*fn_unserialize)(const void *data, size_t size);
+static bool (*fn_serialize)(void *, size_t);
+static bool (*fn_unserialize)(const void *, size_t);
 
-static pthread_mutex_t g_win_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_thread;
-static volatile bool g_running = false;
-static volatile bool g_paused = false;
-static volatile bool g_reset_req = false;
-static volatile int32_t g_buttons = 0;
+static volatile bool g_running, g_paused, g_reset_req;
+static volatile int32_t g_buttons;
+static volatile int g_save_req;
+static int g_load_result; /* 0 menunggu, 1 sukses, -1 gagal */
 
-static ANativeWindow *g_window = NULL;
-static char g_sys_dir[512];
-static char g_save_dir[512];
-static char g_game_path[1024];
-static char g_state_path[1024];
-static volatile int g_save_req = 0;
+static ANativeWindow *g_window;
+static unsigned g_surface_gen, g_applied_gen;
 
-static int g_pix_fmt = RETRO_PIXEL_FORMAT_RGB565;
-static double g_fps = 60.0;
-static double g_sample_rate = 44100.0;
-static unsigned g_win_w = 0, g_win_h = 0;
+static char g_core_path[1024], g_game_path[1024], g_state_path[1024];
+static char g_sys_dir[512], g_save_dir[512];
+static int g_pix_fmt; /* default libretro: 0RGB1555 */
 
-static JavaVM *g_jvm = NULL;
-static jobject g_cb_obj = NULL;
-static jmethodID g_mid_audio = NULL;
-static jmethodID g_mid_init_audio = NULL;
-static jshortArray g_audio_buf = NULL;
-static int g_audio_cap = 0;
-static JNIEnv *g_emu_env = NULL;
+static EGLDisplay g_dpy = EGL_NO_DISPLAY;
+static EGLConfig g_cfg;
+static EGLContext g_ctx = EGL_NO_CONTEXT;
+static EGLSurface g_pbuf = EGL_NO_SURFACE, g_surf = EGL_NO_SURFACE;
 
-static void env_log(int level, const char *fmt, ...) {
-    (void)level;
-    va_list ap;
-    va_start(ap, fmt);
-    __android_log_vprint(ANDROID_LOG_INFO, "PCSX", fmt, ap);
-    va_end(ap);
-}
+static struct hw_render_t g_hw;
+static bool g_use_hw;
+static GLuint g_fbo, g_fbo_tex, g_fbo_depth, g_sw_fbo, g_sw_tex;
+static unsigned g_fbo_w, g_fbo_h, g_sw_w, g_sw_h;
+static uint32_t *g_sw_buf;
 
-struct retro_log_callback { void (*log)(int level, const char *fmt, ...); };
+static JavaVM *g_jvm;
+static jobject g_cb_obj;
+static jmethodID g_mid_audio, g_mid_init_audio;
+static jshortArray g_audio_buf;
+static int g_audio_cap;
+static JNIEnv *g_emu_env;
 
-static bool cb_env(unsigned cmd, void *data) {
-    switch (cmd) {
-        case RETRO_ENVIRONMENT_GET_CAN_DUPE:
-            *(bool *)data = true;
-            return true;
-        case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
-            int fmt = *(const int *)data;
-            if (fmt == RETRO_PIXEL_FORMAT_RGB565 ||
-                fmt == RETRO_PIXEL_FORMAT_XRGB8888 ||
-                fmt == RETRO_PIXEL_FORMAT_0RGB1555) {
-                g_pix_fmt = fmt;
-                return true;
-            }
-            return false;
+/* ---------- Core options ---------- */
+struct core_opt { char key[64], val[64], ret[64]; };
+static struct core_opt g_opts[64] = {
+    {"swanstation_GPU_Renderer", "OpenGL", ""},
+    {"swanstation_GPU_ResolutionScale", "2", ""},
+    {"swanstation_GPU_TextureFilter", "Nearest", ""},
+    {"swanstation_GPU_WidescreenHack", "false", ""},
+    {"swanstation_GPU_PGXPEnable", "false", ""},
+};
+static int g_opt_count = 5;
+static bool g_opt_dirty;
+static bool g_linear = true;
+static pthread_mutex_t g_opt_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void set_option(const char *key, const char *val) {
+    pthread_mutex_lock(&g_opt_lock);
+    if (strcmp(key, "doa_filter") == 0) {
+        g_linear = strcmp(val, "linear") == 0;
+    } else {
+        int i = 0;
+        while (i < g_opt_count && strcmp(g_opts[i].key, key) != 0) i++;
+        if (i < 64) {
+            if (i == g_opt_count) g_opt_count++;
+            snprintf(g_opts[i].key, sizeof(g_opts[i].key), "%s", key);
+            snprintf(g_opts[i].val, sizeof(g_opts[i].val), "%s", val);
+            g_opt_dirty = true;
         }
-        case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
-            *(const char **)data = g_sys_dir;
-            return true;
-        case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
-            *(const char **)data = g_save_dir;
-            return true;
-        case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-            *(bool *)data = false;
-            return true;
-        case RETRO_ENVIRONMENT_GET_VARIABLE:
-            return false;
-        case RETRO_ENVIRONMENT_SET_VARIABLES:
-        case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
-        case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
-            return true;
-        case RETRO_ENVIRONMENT_SET_MESSAGE:
-            if (data && ((const struct retro_message *)data)->msg) {
-                LOGI("CORE: %s", ((const struct retro_message *)data)->msg);
-            }
-            return true;
-        case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
-            ((struct retro_log_callback *)data)->log = env_log;
-            return true;
-        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
-            const struct retro_system_av_info *av = (const struct retro_system_av_info *)data;
-            if (av->timing.fps > 10.0) g_fps = av->timing.fps;
-            if (av->timing.sample_rate > 8000.0) {
-                g_sample_rate = av->timing.sample_rate;
-                if (g_emu_env && g_cb_obj && g_mid_init_audio) {
-                    (*g_emu_env)->CallVoidMethod(g_emu_env, g_cb_obj, g_mid_init_audio, (jint)g_sample_rate);
-                }
-            }
-            return true;
-        }
-        case RETRO_ENVIRONMENT_SET_GEOMETRY:
-            return true;
-        case RETRO_ENVIRONMENT_GET_LANGUAGE:
-            *(unsigned *)data = 0;
-            return true;
-        case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
-            *(unsigned *)data = 0;
-            return true;
-        default:
-            return false;
     }
+    pthread_mutex_unlock(&g_opt_lock);
 }
 
-static inline uint32_t rgb565_to_rgba(uint16_t p) {
-    uint32_t r = ((p >> 11) & 0x1F); r = (r << 3) | (r >> 2);
-    uint32_t g = ((p >> 5) & 0x3F);  g = (g << 2) | (g >> 4);
-    uint32_t b = (p & 0x1F);         b = (b << 3) | (b >> 2);
-    return 0xFF000000u | (b << 16) | (g << 8) | r;
+static bool get_option(struct variable_t *var) {
+    bool found = false;
+    var->value = NULL;
+    pthread_mutex_lock(&g_opt_lock);
+    for (int i = 0; i < g_opt_count; i++) {
+        if (var->key && strcmp(g_opts[i].key, var->key) == 0) {
+            memcpy(g_opts[i].ret, g_opts[i].val, sizeof(g_opts[i].ret));
+            var->value = g_opts[i].ret;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_opt_lock);
+    return found;
 }
 
-static inline uint32_t xrgb8888_to_rgba(uint32_t p) {
-    uint32_t r = (p >> 16) & 0xFFu;
-    uint32_t g = (p >> 8) & 0xFFu;
-    uint32_t b = p & 0xFFu;
-    return 0xFF000000u | (b << 16) | (g << 8) | r;
+/* ---------- Video (EGL / GLES3) ---------- */
+static uintptr_t hw_get_framebuffer(void) { return g_fbo; }
+
+static proc_t hw_get_proc(const char *sym) {
+    proc_t p = (proc_t)eglGetProcAddress(sym);
+    if (!p) *(void **)(&p) = dlsym(RTLD_DEFAULT, sym);
+    return p;
 }
 
-static inline uint32_t rgb1555_to_rgba(uint16_t p) {
-    uint32_t r = ((p >> 10) & 0x1F); r = (r << 3) | (r >> 2);
-    uint32_t g = ((p >> 5) & 0x1F);  g = (g << 3) | (g >> 2);
-    uint32_t b = (p & 0x1F);         b = (b << 3) | (b >> 2);
+static bool egl_init(void) {
+    const EGLint cfg_attr[] = {
+        EGL_RENDERABLE_TYPE, 0x0040, /* ES3 */
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE };
+    const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    const EGLint pb_attr[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    EGLint n = 0;
+    g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (!eglInitialize(g_dpy, NULL, NULL)) return false;
+    if (!eglChooseConfig(g_dpy, cfg_attr, &g_cfg, 1, &n) || n < 1) return false;
+    g_ctx = eglCreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, ctx_attr);
+    g_pbuf = eglCreatePbufferSurface(g_dpy, g_cfg, pb_attr);
+    if (g_ctx == EGL_NO_CONTEXT || g_pbuf == EGL_NO_SURFACE) return false;
+    return eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
+}
+
+static void update_surface(void) {
+    pthread_mutex_lock(&g_lock);
+    if (g_applied_gen != g_surface_gen) {
+        eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
+        if (g_surf != EGL_NO_SURFACE) eglDestroySurface(g_dpy, g_surf);
+        g_surf = EGL_NO_SURFACE;
+        if (g_window) {
+            EGLint vid = 0;
+            eglGetConfigAttrib(g_dpy, g_cfg, EGL_NATIVE_VISUAL_ID, &vid);
+            ANativeWindow_setBuffersGeometry(g_window, 0, 0, vid);
+            g_surf = eglCreateWindowSurface(g_dpy, g_cfg, g_window, NULL);
+            if (g_surf != EGL_NO_SURFACE) {
+                eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx);
+                eglSwapInterval(g_dpy, 0); /* tempo diatur audio */
+            }
+        }
+        g_applied_gen = g_surface_gen;
+        pthread_cond_broadcast(&g_cond);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void resize_fbo(unsigned w, unsigned h) {
+    if (w == 0 || h == 0 || (w <= g_fbo_w && h <= g_fbo_h)) return;
+    if (w > g_fbo_w) g_fbo_w = w;
+    if (h > g_fbo_h) g_fbo_h = h;
+    if (!g_fbo) glGenFramebuffers(1, &g_fbo);
+    if (g_fbo_tex) glDeleteTextures(1, &g_fbo_tex);
+    if (g_fbo_depth) glDeleteRenderbuffers(1, &g_fbo_depth);
+    glGenTextures(1, &g_fbo_tex);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, g_fbo_w, g_fbo_h);
+    glGenRenderbuffers(1, &g_fbo_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, g_fbo_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_fbo_w, g_fbo_h);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbo_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_fbo_depth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) LOGE("FBO tidak lengkap");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void present(GLuint src, unsigned w, unsigned h, bool flip) {
+    EGLint sw = 0, sh = 0;
+    eglQuerySurface(g_dpy, g_surf, EGL_WIDTH, &sw);
+    eglQuerySurface(g_dpy, g_surf, EGL_HEIGHT, &sh);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, w, h, 0, flip ? sh : 0, sw, flip ? 0 : sh,
+                      GL_COLOR_BUFFER_BIT, g_linear ? GL_LINEAR : GL_NEAREST);
+    eglSwapBuffers(g_dpy, g_surf);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static uint32_t to_rgba(uint32_t p) {
+    uint32_t r, g, b;
+    if (g_pix_fmt == 1) { /* XRGB8888 */
+        r = (p >> 16) & 255; g = (p >> 8) & 255; b = p & 255;
+    } else if (g_pix_fmt == 2) { /* RGB565 */
+        r = (p >> 11) & 31; g = (p >> 5) & 63; b = p & 31;
+        r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
+    } else {
+        r = (p >> 10) & 31; g = (p >> 5) & 31; b = p & 31;
+        r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
+    }
     return 0xFF000000u | (b << 16) | (g << 8) | r;
 }
 
 static void cb_video(const void *data, unsigned w, unsigned h, size_t pitch) {
-    if (!data || w == 0 || h == 0) return;
-    pthread_mutex_lock(&g_win_lock);
-    if (!g_window) {
-        pthread_mutex_unlock(&g_win_lock);
+    if (!data || !w || !h || g_surf == EGL_NO_SURFACE) return;
+    if (data == HW_FRAME_VALID) {
+        present(g_fbo, w, h, !g_hw.bottom_left_origin);
         return;
     }
-    if (g_win_w != w || g_win_h != h) {
-        ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, WINDOW_FORMAT_RGBA_8888);
-        g_win_w = w;
-        g_win_h = h;
+    if (w != g_sw_w || h != g_sw_h) {
+        uint32_t *nb = (uint32_t *)realloc(g_sw_buf, (size_t)w * h * 4);
+        if (!nb) return;
+        g_sw_buf = nb;
+        if (g_sw_tex) glDeleteTextures(1, &g_sw_tex);
+        glGenTextures(1, &g_sw_tex);
+        glBindTexture(GL_TEXTURE_2D, g_sw_tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        if (!g_sw_fbo) glGenFramebuffers(1, &g_sw_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_sw_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_sw_tex, 0);
+        g_sw_w = w;
+        g_sw_h = h;
     }
-    ANativeWindow_Buffer buf;
-    if (ANativeWindow_lock(g_window, &buf, NULL) == 0) {
-        uint32_t *dst = (uint32_t *)buf.bits;
-        int dst_stride = buf.stride;
-        unsigned copy_w = (w < (unsigned)buf.width) ? w : (unsigned)buf.width;
-        unsigned copy_h = (h < (unsigned)buf.height) ? h : (unsigned)buf.height;
-        const uint8_t *src = (const uint8_t *)data;
-        for (unsigned y = 0; y < copy_h; y++) {
-            uint32_t *drow = dst + (size_t)y * dst_stride;
-            if (g_pix_fmt == RETRO_PIXEL_FORMAT_RGB565) {
-                const uint16_t *srow = (const uint16_t *)(src + (size_t)y * pitch);
-                for (unsigned x = 0; x < copy_w; x++) drow[x] = rgb565_to_rgba(srow[x]);
-            } else if (g_pix_fmt == RETRO_PIXEL_FORMAT_XRGB8888) {
-                const uint32_t *srow = (const uint32_t *)(src + (size_t)y * pitch);
-                for (unsigned x = 0; x < copy_w; x++) drow[x] = xrgb8888_to_rgba(srow[x]);
-            } else {
-                const uint16_t *srow = (const uint16_t *)(src + (size_t)y * pitch);
-                for (unsigned x = 0; x < copy_w; x++) drow[x] = rgb1555_to_rgba(srow[x]);
-            }
+    for (unsigned y = 0; y < h; y++) {
+        const uint8_t *row = (const uint8_t *)data + (size_t)y * pitch;
+        for (unsigned x = 0; x < w; x++) {
+            uint32_t p = g_pix_fmt == 1 ? ((const uint32_t *)row)[x] : ((const uint16_t *)row)[x];
+            g_sw_buf[(size_t)y * w + x] = to_rgba(p);
         }
-        ANativeWindow_unlockAndPost(g_window);
     }
-    pthread_mutex_unlock(&g_win_lock);
+    glBindTexture(GL_TEXTURE_2D, g_sw_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_sw_buf);
+    present(g_sw_fbo, w, h, true);
+}
+
+/* ---------- Environment, audio, input ---------- */
+static void env_log(int level, const char *fmt, ...) {
+    (void)level;
+    va_list ap;
+    va_start(ap, fmt);
+    __android_log_vprint(ANDROID_LOG_INFO, "CORE", fmt, ap);
+    va_end(ap);
+}
+
+static void send_audio_rate(double rate) {
+    if (rate > 8000.0 && g_emu_env && g_cb_obj && g_mid_init_audio)
+        (*g_emu_env)->CallVoidMethod(g_emu_env, g_cb_obj, g_mid_init_audio, (jint)rate);
+}
+
+static bool cb_env(unsigned cmd, void *data) {
+    switch (cmd) {
+        case 3: *(bool *)data = true; return true;                  /* CAN_DUPE */
+        case 6:                                                     /* SET_MESSAGE */
+            if (data && ((struct message_t *)data)->msg) LOGI("%s", ((struct message_t *)data)->msg);
+            return true;
+        case 9: *(const char **)data = g_sys_dir; return true;      /* SYSTEM_DIR */
+        case 10: {                                                  /* PIXEL_FORMAT */
+            int fmt = *(const int *)data;
+            if (fmt < 0 || fmt > 2) return false;
+            g_pix_fmt = fmt;
+            return true;
+        }
+        case 11: case 16: case 18: return true;
+        case 14: {                                                  /* SET_HW_RENDER */
+            struct hw_render_t *hw = (struct hw_render_t *)data;
+            if (hw->context_type != HW_CONTEXT_GLES3 &&
+                !(hw->context_type == 5 && hw->version_major == 3)) return false;
+            hw->get_current_framebuffer = hw_get_framebuffer;
+            hw->get_proc_address = hw_get_proc;
+            g_hw = *hw;
+            g_use_hw = true;
+            return true;
+        }
+        case 15: return get_option((struct variable_t *)data);      /* GET_VARIABLE */
+        case 17:                                                    /* VARIABLE_UPDATE */
+            pthread_mutex_lock(&g_opt_lock);
+            *(bool *)data = g_opt_dirty;
+            g_opt_dirty = false;
+            pthread_mutex_unlock(&g_opt_lock);
+            return true;
+        case 27: ((struct log_cb_t *)data)->log = env_log; return true;
+        case 31: *(const char **)data = g_save_dir; return true;    /* SAVE_DIR */
+        case 32: {                                                  /* SET_SYSTEM_AV_INFO */
+            const struct av_info_t *av = (const struct av_info_t *)data;
+            if (g_use_hw) resize_fbo(av->geometry.max_width, av->geometry.max_height);
+            send_audio_rate(av->timing.sample_rate);
+            return true;
+        }
+        case 37: return true;                                       /* SET_GEOMETRY */
+        case 39: *(unsigned *)data = 0; return true;                /* LANGUAGE */
+        case 52: *(unsigned *)data = 0; return true;                /* OPTIONS_VERSION */
+        case 56: *(unsigned *)data = HW_CONTEXT_GLES3; return true; /* PREFERRED_HW */
+        default: return false;
+    }
 }
 
 static size_t cb_audio_batch(const int16_t *data, size_t frames) {
@@ -274,106 +360,41 @@ static void cb_input_poll(void) {}
 
 static int16_t cb_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
     (void)index;
-    if (port != 0 || device != RETRO_DEVICE_JOYPAD) return 0;
-    int32_t mask = g_buttons;
-    if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)(mask & 0xFFFF);
-    if (id >= 16) return 0;
-    return (mask & (1 << id)) ? 1 : 0;
+    if (port != 0 || device != 1) return 0;
+    if (id == 256) return (int16_t)(g_buttons & 0xFFFF);
+    return id < 16 ? (g_buttons >> id) & 1 : 0;
 }
 
+/* ---------- Save state ---------- */
 static void do_save_state(void) {
-    if (!fn_serialize_size || !fn_serialize) return;
     size_t sz = fn_serialize_size();
-    if (sz == 0) return;
-    void *buf = malloc(sz);
-    if (!buf) return;
-    if (fn_serialize(buf, sz)) {
+    void *buf = sz ? malloc(sz) : NULL;
+    if (buf && fn_serialize(buf, sz)) {
         FILE *f = fopen(g_state_path, "wb");
-        if (f) { fwrite(buf, 1, sz, f); fclose(f); LOGI("State saved (%zu bytes)", sz); }
+        if (f) { fwrite(buf, 1, sz, f); fclose(f); }
     }
     free(buf);
 }
 
 static void do_load_state(void) {
-    if (!fn_unserialize) return;
     FILE *f = fopen(g_state_path, "rb");
     if (!f) return;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz > 0) {
-        void *buf = malloc((size_t)sz);
-        if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz) {
-            fn_unserialize(buf, (size_t)sz);
-            LOGI("State loaded (%ld bytes)", sz);
-        }
-        free(buf);
-    }
+    void *buf = sz > 0 ? malloc((size_t)sz) : NULL;
+    if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz) fn_unserialize(buf, (size_t)sz);
+    free(buf);
     fclose(f);
 }
 
-static void *emu_loop(void *arg) {
-    (void)arg;
-    (*g_jvm)->AttachCurrentThread(g_jvm, &g_emu_env, NULL);
-    struct retro_system_av_info av;
-    memset(&av, 0, sizeof(av));
-    fn_get_av_info(&av);
-    if (av.timing.fps > 10.0) g_fps = av.timing.fps;
-    if (av.timing.sample_rate > 8000.0) g_sample_rate = av.timing.sample_rate;
-    if (g_cb_obj && g_mid_init_audio) {
-        (*g_emu_env)->CallVoidMethod(g_emu_env, g_cb_obj, g_mid_init_audio, (jint)g_sample_rate);
-    }
-    while (g_running) {
-        if (g_paused) { usleep(16000); continue; }
-        if (g_reset_req) { g_reset_req = false; fn_reset(); }
-        if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
-        if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
-        fn_run();
-    }
-    if (g_audio_buf) {
-        (*g_emu_env)->DeleteGlobalRef(g_emu_env, g_audio_buf);
-        g_audio_buf = NULL;
-        g_audio_cap = 0;
-    }
-    (*g_jvm)->DetachCurrentThread(g_jvm);
-    g_emu_env = NULL;
-    return NULL;
-}
+/* ---------- Thread emulasi ---------- */
+#define LOAD_SYM(dst, name) do { *(void **)(&dst) = dlsym(g_core, name); \
+    if (!(dst)) { LOGE("Missing %s", name); return false; } } while (0)
 
-#define LOAD_SYM(dst, name) do { *(void **)(&dst) = dlsym(g_core, name); if (!(dst)) { LOGE("Missing %s", name); dlclose(g_core); g_core = NULL; return JNI_FALSE; } } while (0)
-
-JNIEXPORT jboolean JNICALL
-Java_com_doa_ps1_RetroBridge_start(JNIEnv *env, jobject thiz,
-    jstring corePath, jstring gamePath, jstring sysDir, jstring saveDir) {
-    if (g_running) return JNI_TRUE;
-    (*env)->GetJavaVM(env, &g_jvm);
-    if (g_cb_obj) (*env)->DeleteGlobalRef(env, g_cb_obj);
-    g_cb_obj = (*env)->NewGlobalRef(env, thiz);
-    jclass cls = (*env)->GetObjectClass(env, thiz);
-    g_mid_init_audio = (*env)->GetMethodID(env, cls, "initAudio", "(I)V");
-    g_mid_audio = (*env)->GetMethodID(env, cls, "writeAudio", "([SI)V");
-
-    char c_core_buf[1024];
-    const char *c_core = (*env)->GetStringUTFChars(env, corePath, NULL);
-    const char *c_game = (*env)->GetStringUTFChars(env, gamePath, NULL);
-    const char *c_sys  = (*env)->GetStringUTFChars(env, sysDir, NULL);
-    const char *c_save = (*env)->GetStringUTFChars(env, saveDir, NULL);
-    snprintf(c_core_buf, sizeof(c_core_buf), "%s", c_core);
-    snprintf(g_sys_dir, sizeof(g_sys_dir), "%s", c_sys);
-    snprintf(g_save_dir, sizeof(g_save_dir), "%s", c_save);
-    snprintf(g_game_path, sizeof(g_game_path), "%s", c_game);
-    snprintf(g_state_path, sizeof(g_state_path), "%s/doa_quick.state", c_save);
-    (*env)->ReleaseStringUTFChars(env, corePath, c_core);
-    (*env)->ReleaseStringUTFChars(env, gamePath, c_game);
-    (*env)->ReleaseStringUTFChars(env, sysDir, c_sys);
-    (*env)->ReleaseStringUTFChars(env, saveDir, c_save);
-
-    g_core = dlopen(c_core_buf, RTLD_LAZY);
-    if (!g_core) {
-        LOGE("dlopen failed: %s", dlerror());
-        return JNI_FALSE;
-    }
-
+static bool load_core(void) {
+    g_core = dlopen(g_core_path, RTLD_LAZY);
+    if (!g_core) { LOGE("dlopen: %s", dlerror()); return false; }
     LOAD_SYM(fn_set_env, "retro_set_environment");
     LOAD_SYM(fn_set_video, "retro_set_video_refresh");
     LOAD_SYM(fn_set_audio, "retro_set_audio_sample");
@@ -390,7 +411,6 @@ Java_com_doa_ps1_RetroBridge_start(JNIEnv *env, jobject thiz,
     LOAD_SYM(fn_serialize_size, "retro_serialize_size");
     LOAD_SYM(fn_serialize, "retro_serialize");
     LOAD_SYM(fn_unserialize, "retro_unserialize");
-
     fn_set_env(cb_env);
     fn_set_video(cb_video);
     fn_set_audio(cb_audio);
@@ -398,46 +418,157 @@ Java_com_doa_ps1_RetroBridge_start(JNIEnv *env, jobject thiz,
     fn_set_input_poll(cb_input_poll);
     fn_set_input_state(cb_input_state);
     fn_init();
-
-    struct retro_game_info info;
-    memset(&info, 0, sizeof(info));
-    info.path = g_game_path;
-    bool ok = fn_load_game(&info);
-
-    if (!ok) {
-        LOGE("retro_load_game failed for %s", g_game_path);
+    struct game_info_t info = { g_game_path, NULL, 0, NULL };
+    if (!fn_load_game(&info)) {
+        LOGE("retro_load_game gagal: %s", g_game_path);
         fn_deinit();
-        dlclose(g_core);
-        g_core = NULL;
-        return JNI_FALSE;
+        return false;
     }
+    return true;
+}
 
+static void set_load_result(int r) {
+    pthread_mutex_lock(&g_lock);
+    g_load_result = r;
+    pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void *emu_loop(void *arg) {
+    (void)arg;
+    (*g_jvm)->AttachCurrentThread(g_jvm, &g_emu_env, NULL);
+    bool ok = egl_init() && load_core();
+    if (ok) {
+        struct av_info_t av;
+        memset(&av, 0, sizeof(av));
+        fn_get_av_info(&av);
+        send_audio_rate(av.timing.sample_rate);
+        if (g_use_hw) {
+            resize_fbo(av.geometry.max_width, av.geometry.max_height);
+            if (g_hw.context_reset) g_hw.context_reset();
+        }
+        set_load_result(1);
+        while (g_running) {
+            update_surface();
+            if (g_paused) { usleep(16000); continue; }
+            if (g_reset_req) { g_reset_req = false; fn_reset(); }
+            if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
+            if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
+            fn_run();
+        }
+        if (g_use_hw && g_hw.context_destroy) g_hw.context_destroy();
+        fn_unload_game();
+        fn_deinit();
+    }
+    if (g_core) { dlclose(g_core); g_core = NULL; }
+    if (g_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_surf != EGL_NO_SURFACE) eglDestroySurface(g_dpy, g_surf);
+        if (g_pbuf != EGL_NO_SURFACE) eglDestroySurface(g_dpy, g_pbuf);
+        if (g_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_dpy, g_ctx);
+        eglTerminate(g_dpy);
+    }
+    /* Objek GL ikut hilang bersama context */
+    g_dpy = EGL_NO_DISPLAY;
+    g_ctx = EGL_NO_CONTEXT;
+    g_surf = g_pbuf = EGL_NO_SURFACE;
+    g_fbo = g_fbo_tex = g_fbo_depth = g_sw_fbo = g_sw_tex = 0;
+    g_fbo_w = g_fbo_h = g_sw_w = g_sw_h = 0;
+    free(g_sw_buf);
+    g_sw_buf = NULL;
+    g_use_hw = false;
+    g_pix_fmt = 0;
+    if (g_audio_buf) (*g_emu_env)->DeleteGlobalRef(g_emu_env, g_audio_buf);
+    g_audio_buf = NULL;
+    g_audio_cap = 0;
+    if (!ok) set_load_result(-1);
+    (*g_jvm)->DetachCurrentThread(g_jvm);
+    g_emu_env = NULL;
+    return NULL;
+}
+
+/* ---------- JNI ---------- */
+static void copy_jstr(JNIEnv *env, jstring s, char *dst, size_t n) {
+    const char *c = (*env)->GetStringUTFChars(env, s, NULL);
+    snprintf(dst, n, "%s", c);
+    (*env)->ReleaseStringUTFChars(env, s, c);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_doa_ps1_RetroBridge_start(JNIEnv *env, jobject thiz,
+    jstring corePath, jstring gamePath, jstring sysDir, jstring saveDir) {
+    if (g_running) return JNI_TRUE;
+    (*env)->GetJavaVM(env, &g_jvm);
+    if (g_cb_obj) (*env)->DeleteGlobalRef(env, g_cb_obj);
+    g_cb_obj = (*env)->NewGlobalRef(env, thiz);
+    jclass cls = (*env)->GetObjectClass(env, thiz);
+    g_mid_init_audio = (*env)->GetMethodID(env, cls, "initAudio", "(I)V");
+    g_mid_audio = (*env)->GetMethodID(env, cls, "writeAudio", "([SI)V");
+    copy_jstr(env, corePath, g_core_path, sizeof(g_core_path));
+    copy_jstr(env, gamePath, g_game_path, sizeof(g_game_path));
+    copy_jstr(env, sysDir, g_sys_dir, sizeof(g_sys_dir));
+    copy_jstr(env, saveDir, g_save_dir, sizeof(g_save_dir));
+    /* State tiap core tidak kompatibel, jadi dipisah */
+    snprintf(g_state_path, sizeof(g_state_path), "%s/%s", g_save_dir,
+             strstr(g_core_path, "swanstation") ? "doa_swan.state" : "doa_quick.state");
+
+    pthread_mutex_lock(&g_lock);
+    g_load_result = 0;
+    g_applied_gen = g_surface_gen - 1;
     g_running = true;
     g_paused = false;
-    pthread_create(&g_thread, NULL, emu_loop, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (pthread_create(&g_thread, NULL, emu_loop, NULL) != 0) {
+        g_running = false;
+        return JNI_FALSE;
+    }
+    pthread_mutex_lock(&g_lock);
+    while (g_load_result == 0) pthread_cond_wait(&g_cond, &g_lock);
+    int result = g_load_result;
+    pthread_mutex_unlock(&g_lock);
+    if (result < 0) {
+        pthread_join(g_thread, NULL);
+        g_running = false;
+        return JNI_FALSE;
+    }
     return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_doa_ps1_RetroBridge_setSurface(JNIEnv *env, jobject thiz, jobject surface) {
     (void)thiz;
-    pthread_mutex_lock(&g_win_lock);
-    if (g_window) { ANativeWindow_release(g_window); g_window = NULL; }
-    if (surface) { g_window = ANativeWindow_fromSurface(env, surface); }
-    g_win_w = 0; g_win_h = 0;
-    pthread_mutex_unlock(&g_win_lock);
+    pthread_mutex_lock(&g_lock);
+    if (g_window) ANativeWindow_release(g_window);
+    g_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+    g_surface_gen++;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 1;
+    while (g_running && g_applied_gen != g_surface_gen) {
+        if (pthread_cond_timedwait(&g_cond, &g_lock, &until) != 0) break;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_doa_ps1_RetroBridge_setOption(JNIEnv *env, jobject thiz, jstring key, jstring value) {
+    (void)thiz;
+    char k[64], v[64];
+    copy_jstr(env, key, k, sizeof(k));
+    copy_jstr(env, value, v, sizeof(v));
+    set_option(k, v);
 }
 
 JNIEXPORT void JNICALL
 Java_com_doa_ps1_RetroBridge_setButtons(JNIEnv *env, jobject thiz, jint mask) {
     (void)env; (void)thiz;
-    g_buttons = (int32_t)mask;
+    g_buttons = mask;
 }
 
 JNIEXPORT void JNICALL
 Java_com_doa_ps1_RetroBridge_setPaused(JNIEnv *env, jobject thiz, jboolean paused) {
     (void)env; (void)thiz;
-    g_paused = paused ? true : false;
+    g_paused = paused;
 }
 
 JNIEXPORT void JNICALL
@@ -464,8 +595,5 @@ Java_com_doa_ps1_RetroBridge_stop(JNIEnv *env, jobject thiz) {
     if (!g_running) return;
     g_running = false;
     pthread_join(g_thread, NULL);
-    if (fn_unload_game) fn_unload_game();
-    if (fn_deinit) fn_deinit();
-    if (g_core) { dlclose(g_core); g_core = NULL; }
     if (g_cb_obj) { (*env)->DeleteGlobalRef(env, g_cb_obj); g_cb_obj = NULL; }
 }
