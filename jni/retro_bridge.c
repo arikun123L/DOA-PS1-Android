@@ -67,6 +67,17 @@ static size_t (*fn_serialize_size)(void);
 static bool (*fn_serialize)(void *, size_t);
 static bool (*fn_unserialize)(const void *, size_t);
 
+static void (*fn_cheat_reset)(void);
+static void (*fn_cheat_set)(unsigned, bool, const char *);
+
+/* Cheat aktif: diisi thread UI, diterapkan thread emulator */
+#define MAX_CHEATS 64
+#define CHEAT_LEN 1024
+static char g_cheats[MAX_CHEATS][CHEAT_LEN];
+static int g_cheat_count;
+static bool g_cheat_dirty;
+static pthread_mutex_t g_cheat_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_thread;
@@ -389,6 +400,17 @@ static void do_load_state(void) {
     fclose(f);
 }
 
+/* ---------- Cheat ---------- */
+static void apply_cheats(void) {
+    pthread_mutex_lock(&g_cheat_lock);
+    if (g_cheat_dirty) {
+        fn_cheat_reset();
+        for (int i = 0; i < g_cheat_count; i++) fn_cheat_set((unsigned)i, true, g_cheats[i]);
+        g_cheat_dirty = false;
+    }
+    pthread_mutex_unlock(&g_cheat_lock);
+}
+
 /* ---------- Thread emulasi ---------- */
 #define LOAD_SYM(dst, name) do { *(void **)(&dst) = dlsym(g_core, name); \
     if (!(dst)) { LOGE("Missing %s", name); return false; } } while (0)
@@ -412,6 +434,8 @@ static bool load_core(void) {
     LOAD_SYM(fn_serialize_size, "retro_serialize_size");
     LOAD_SYM(fn_serialize, "retro_serialize");
     LOAD_SYM(fn_unserialize, "retro_unserialize");
+    LOAD_SYM(fn_cheat_reset, "retro_cheat_reset");
+    LOAD_SYM(fn_cheat_set, "retro_cheat_set");
     fn_set_env(cb_env);
     fn_set_video(cb_video);
     fn_set_audio(cb_audio);
@@ -455,6 +479,7 @@ static void *emu_loop(void *arg) {
             if (g_reset_req) { g_reset_req = false; fn_reset(); }
             if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
             if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
+            apply_cheats();
             fn_run();
             g_frames++;
         }
@@ -514,6 +539,10 @@ Java_com_doa_ps1_RetroBridge_start(JNIEnv *env, jobject thiz,
     snprintf(g_state_path, sizeof(g_state_path), "%s/%s", g_save_dir,
              strstr(g_core_path, "swanstation") ? "doa_swan.state" : "doa_quick.state");
 
+    pthread_mutex_lock(&g_cheat_lock);
+    g_cheat_dirty = true; /* core baru: kirim ulang cheat */
+    pthread_mutex_unlock(&g_cheat_lock);
+
     pthread_mutex_lock(&g_lock);
     g_load_result = 0;
     g_applied_gen = g_surface_gen - 1;
@@ -559,6 +588,22 @@ Java_com_doa_ps1_RetroBridge_setOption(JNIEnv *env, jobject thiz, jstring key, j
     copy_jstr(env, key, k, sizeof(k));
     copy_jstr(env, value, v, sizeof(v));
     set_option(k, v);
+}
+
+JNIEXPORT void JNICALL
+Java_com_doa_ps1_RetroBridge_setCheats(JNIEnv *env, jobject thiz, jobjectArray codes) {
+    (void)thiz;
+    pthread_mutex_lock(&g_cheat_lock);
+    int n = (*env)->GetArrayLength(env, codes);
+    if (n > MAX_CHEATS) n = MAX_CHEATS;
+    for (int i = 0; i < n; i++) {
+        jstring s = (jstring)(*env)->GetObjectArrayElement(env, codes, i);
+        copy_jstr(env, s, g_cheats[i], CHEAT_LEN);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    g_cheat_count = n;
+    g_cheat_dirty = true;
+    pthread_mutex_unlock(&g_cheat_lock);
 }
 
 JNIEXPORT void JNICALL
