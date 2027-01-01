@@ -223,8 +223,8 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null) return;
-        String game = prefs().getString(KEY_GAME, null);
-        if (game != null && Textures.onResult(this, request, data.getData(), new File(game))) return;
+        String current = prefs().getString(KEY_GAME, null);
+        if (current != null && Textures.onResult(this, request, data.getData(), new File(current))) return;
         if (request != REQ_FOLDER) return;
         Uri tree = data.getData();
         stopCore();
