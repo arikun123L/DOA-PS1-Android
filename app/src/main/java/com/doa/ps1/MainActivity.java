@@ -182,7 +182,7 @@ public class MainActivity extends Activity {
 
     private void showMenu() {
         String[] items = {"Lanjut Main", "Setting Grafis", "Setting Aplikasi", "Reset Game",
-                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Keluar"};
+                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Keluar"};
         new AlertDialog.Builder(this)
                 .setTitle("Pause")
                 .setItems(items, (d, i) -> {
@@ -198,6 +198,8 @@ public class MainActivity extends Activity {
                         pad.setVisibility(pad.getVisibility() == View.VISIBLE
                                 ? View.GONE : View.VISIBLE);
                     } else if (i == 6) {
+                        Cheats.show(this, bridge);
+                    } else if (i == 7) {
                         finish();
                     }
                 })
@@ -259,6 +261,7 @@ public class MainActivity extends Activity {
         saves.mkdirs();
         GraphicsSettings.applyAll(this, bridge::setOption);
         AppSettings.applyAll(this, bridge, pad);
+        Cheats.apply(this, bridge);
         startThread = new Thread(() -> {
             boolean ok = bridge.start(corePath("swanstation"), game,
                     sys.getAbsolutePath(), saves.getAbsolutePath());
