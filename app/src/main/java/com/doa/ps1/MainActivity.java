@@ -46,6 +46,10 @@ public class MainActivity extends Activity {
         public void run() {
             int frames = bridge.takeFrameCount();
             fpsText.setText("FPS " + frames + " | " + coreName);
+            if (bridge.netStatus() < 0) {
+                toast("Mabar terputus");
+                Cheats.apply(MainActivity.this, bridge);
+            }
             handler.postDelayed(this, 1000);
         }
     };
@@ -108,14 +112,17 @@ public class MainActivity extends Activity {
 
         topBar = new LinearLayout(this);
         topBar.addView(button("SAVE", v -> {
+            if (netBlocked()) return;
             bridge.saveState(AppSettings.slot(this));
             toast("Simpan slot " + AppSettings.slot(this));
         }));
         topBar.addView(button("LOAD", v -> {
+            if (netBlocked()) return;
             bridge.loadState(AppSettings.slot(this));
             toast("Muat slot " + AppSettings.slot(this));
         }));
         topBar.addView(button("FF", v -> {
+            if (netBlocked()) return;
             bridge.setFastForward(!bridge.isFastForward());
             toast(bridge.isFastForward() ? "Fast forward aktif" : "Fast forward mati");
         }));
@@ -181,9 +188,16 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    // Aksi yang bikin kedua HP beda kondisi dimatikan saat mabar
+    private boolean netBlocked() {
+        if (!bridge.netActive()) return false;
+        toast("Tidak bisa dipakai saat mabar");
+        return true;
+    }
+
     private void showMenu() {
         String[] items = {"Lanjut Main", "Setting Grafis", "Setting Aplikasi", "Reset Game",
-                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Keluar"};
+                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Mabar", "Keluar"};
         new AlertDialog.Builder(this)
                 .setTitle("Pause")
                 .setItems(items, (d, i) -> {
@@ -192,17 +206,25 @@ public class MainActivity extends Activity {
                     } else if (i == 2) {
                         AppSettings.show(this, bridge, pad, () -> showGameUi(true));
                     } else if (i == 3) {
-                        bridge.reset();
+                        if (!netBlocked()) bridge.reset();
                     } else if (i == 4) {
                         openPicker();
                     } else if (i == 5) {
                         pad.setVisibility(pad.getVisibility() == View.VISIBLE
                                 ? View.GONE : View.VISIBLE);
                     } else if (i == 6) {
-                        Cheats.show(this, bridge);
+                        if (!netBlocked()) Cheats.show(this, bridge);
                     } else if (i == 7) {
                         Textures.show(this);
                     } else if (i == 8) {
+                        if (!"SwanStation".equals(coreName)) {
+                            toast("Matikan Mode Tekstur dulu untuk mabar");
+                        } else if (bridge.netActive()) {
+                            toast("Mabar sedang berjalan");
+                        } else {
+                            Netplay.show(this, bridge);
+                        }
+                    } else if (i == 9) {
                         finish();
                     }
                 })
