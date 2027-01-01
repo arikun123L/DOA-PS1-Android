@@ -8,12 +8,17 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <jni.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include "vk_video.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "DOA-PS1", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "DOA-PS1", __VA_ARGS__)
@@ -78,6 +83,18 @@ static int g_cheat_count;
 static bool g_cheat_dirty;
 static pthread_mutex_t g_cheat_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static void (*fn_set_port)(unsigned, unsigned);
+
+/* Netplay lockstep: yang dikirim hanya tombol, host = P1, tamu = P2 */
+#define NET_DELAY 3 /* jeda input dalam frame */
+#define NET_MAGIC 0x444F4131u
+static int g_net_fd = -1;
+static bool g_net_host;
+static volatile int g_net_status; /* 0 mati, 1 menyambung, 2 aktif, -1 putus */
+static int32_t g_net_input[2], g_net_queue[NET_DELAY];
+static unsigned g_net_frame;
+static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_thread;
@@ -101,6 +118,12 @@ static EGLSurface g_pbuf = EGL_NO_SURFACE, g_surf = EGL_NO_SURFACE;
 
 static struct hw_render_t g_hw;
 static bool g_use_hw;
+static bool g_vk; /* core Beetle PSX HW memakai Vulkan */
+
+static const char *state_name(void) {
+    if (strstr(g_core_path, "swanstation")) return "doa_swan";
+    return g_vk ? "doa_beetle" : "doa_quick";
+}
 static GLuint g_fbo, g_fbo_tex, g_fbo_depth, g_sw_fbo, g_sw_tex;
 static unsigned g_fbo_w, g_fbo_h, g_sw_w, g_sw_h;
 static uint32_t *g_sw_buf;
@@ -189,6 +212,13 @@ static bool egl_init(void) {
 static void update_surface(void) {
     pthread_mutex_lock(&g_lock);
     if (g_applied_gen != g_surface_gen) {
+        if (g_vk) {
+            vk_set_window(g_window);
+            g_applied_gen = g_surface_gen;
+            pthread_cond_broadcast(&g_cond);
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
         eglMakeCurrent(g_dpy, g_pbuf, g_pbuf, g_ctx);
         if (g_surf != EGL_NO_SURFACE) eglDestroySurface(g_dpy, g_surf);
         g_surf = EGL_NO_SURFACE;
@@ -256,6 +286,10 @@ static uint32_t to_rgba(uint32_t p) {
 }
 
 static void cb_video(const void *data, unsigned w, unsigned h, size_t pitch) {
+    if (g_vk) {
+        vk_frame(data == HW_FRAME_VALID, w, h);
+        return;
+    }
     if (!data || !w || !h || g_surf == EGL_NO_SURFACE) return;
     if (data == HW_FRAME_VALID) {
         present(g_fbo, w, h, !g_hw.bottom_left_origin);
@@ -302,6 +336,7 @@ static void send_audio_rate(double rate) {
 }
 
 static bool cb_env(unsigned cmd, void *data) {
+    if (g_vk && vk_env(cmd, data)) return true;
     switch (cmd) {
         case 3: *(bool *)data = true; return true;                  /* CAN_DUPE */
         case 6:                                                     /* SET_MESSAGE */
@@ -372,9 +407,13 @@ static void cb_input_poll(void) {}
 
 static int16_t cb_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
     (void)index;
-    if (port != 0 || device != 1) return 0;
-    if (id == 256) return (int16_t)(g_buttons & 0xFFFF);
-    return id < 16 ? (g_buttons >> id) & 1 : 0;
+    if (device != 1 || port > 1) return 0;
+    int32_t buttons;
+    if (g_net_status == 2) buttons = g_net_input[port];
+    else if (port == 0) buttons = g_buttons;
+    else return 0;
+    if (id == 256) return (int16_t)(buttons & 0xFFFF);
+    return id < 16 ? (buttons >> id) & 1 : 0;
 }
 
 /* ---------- Save state ---------- */
@@ -411,6 +450,75 @@ static void apply_cheats(void) {
     pthread_mutex_unlock(&g_cheat_lock);
 }
 
+/* ---------- Netplay ---------- */
+static bool net_io(void *buf, size_t len, bool sending) {
+    char *p = buf;
+    while (len) {
+        ssize_t n = sending ? send(g_net_fd, p, len, MSG_NOSIGNAL) : recv(g_net_fd, p, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static void net_end(int status) {
+    pthread_mutex_lock(&g_net_lock);
+    if (g_net_fd >= 0) close(g_net_fd);
+    g_net_fd = -1;
+    g_net_status = status;
+    pthread_mutex_unlock(&g_net_lock);
+}
+
+/* Host mengirim save state supaya kedua HP mulai dari titik yang sama */
+static bool net_handshake(void) {
+    uint32_t head[2] = { NET_MAGIC, (uint32_t)fn_serialize_size() };
+    uint8_t ack = 1;
+    if (g_net_host) {
+        void *buf = malloc(head[1]);
+        bool ok = buf && fn_serialize(buf, head[1])
+                && net_io(head, sizeof(head), true) && net_io(buf, head[1], true)
+                && net_io(&ack, 1, false) && ack == 1;
+        /* Host ikut memuat state yang sama agar kondisi internalnya identik */
+        ok = ok && fn_unserialize(buf, head[1]);
+        free(buf);
+        return ok;
+    }
+    uint32_t got[2];
+    if (!net_io(got, sizeof(got), false) || got[0] != NET_MAGIC || got[1] != head[1]) return false;
+    void *buf = malloc(got[1]);
+    bool ok = buf && net_io(buf, got[1], false) && fn_unserialize(buf, got[1]);
+    free(buf);
+    ack = ok ? 1 : 0;
+    return net_io(&ack, 1, true) && ok;
+}
+
+static bool net_exchange(void) {
+    int32_t local = g_buttons, remote = 0;
+    unsigned slot = g_net_frame % NET_DELAY;
+    int32_t mine = g_net_queue[slot];
+    g_net_queue[slot] = local;
+    if (!net_io(&local, sizeof(local), true)) return false;
+    /* NET_DELAY frame pertama kosong di kedua sisi */
+    if (g_net_frame >= NET_DELAY && !net_io(&remote, sizeof(remote), false)) return false;
+    g_net_input[g_net_host ? 0 : 1] = mine;
+    g_net_input[g_net_host ? 1 : 0] = remote;
+    g_net_frame++;
+    return true;
+}
+
+static void net_step(void) {
+    if (g_net_status == 1) {
+        if (!net_handshake()) { net_end(-1); return; }
+        memset(g_net_queue, 0, sizeof(g_net_queue));
+        g_net_frame = 0;
+        fn_set_port(1, 1); /* stik kedua */
+        g_net_status = 2;
+    }
+    if (g_net_status == 2 && !net_exchange()) net_end(-1);
+}
+
 /* ---------- Thread emulasi ---------- */
 #define LOAD_SYM(dst, name) do { *(void **)(&dst) = dlsym(g_core, name); \
     if (!(dst)) { LOGE("Missing %s", name); return false; } } while (0)
@@ -436,6 +544,7 @@ static bool load_core(void) {
     LOAD_SYM(fn_unserialize, "retro_unserialize");
     LOAD_SYM(fn_cheat_reset, "retro_cheat_reset");
     LOAD_SYM(fn_cheat_set, "retro_cheat_set");
+    LOAD_SYM(fn_set_port, "retro_set_controller_port_device");
     fn_set_env(cb_env);
     fn_set_video(cb_video);
     fn_set_audio(cb_audio);
@@ -444,7 +553,12 @@ static bool load_core(void) {
     fn_set_input_state(cb_input_state);
     fn_init();
     struct game_info_t info = { g_game_path, NULL, 0, NULL };
-    if (!fn_load_game(&info)) {
+    bool loaded = fn_load_game(&info);
+    if (loaded && g_vk && !vk_requested()) {
+        fn_unload_game();
+        loaded = false;
+    }
+    if (!loaded) {
         LOGE("retro_load_game gagal: %s", g_game_path);
         fn_deinit();
         return false;
@@ -462,7 +576,19 @@ static void set_load_result(int r) {
 static void *emu_loop(void *arg) {
     (void)arg;
     (*g_jvm)->AttachCurrentThread(g_jvm, &g_emu_env, NULL);
-    bool ok = egl_init() && load_core();
+    if (g_vk) vk_prepare();
+    bool ok = (g_vk || egl_init()) && load_core();
+    if (ok && g_vk) {
+        pthread_mutex_lock(&g_lock);
+        ok = vk_init(g_window);
+        pthread_mutex_unlock(&g_lock);
+        if (ok) {
+            vk_context_reset();
+        } else {
+            fn_unload_game();
+            fn_deinit();
+        }
+    }
     if (ok) {
         struct av_info_t av;
         memset(&av, 0, sizeof(av));
@@ -480,13 +606,17 @@ static void *emu_loop(void *arg) {
             if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
             if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
             apply_cheats();
+            net_step();
             fn_run();
             g_frames++;
         }
-        if (g_use_hw && g_hw.context_destroy) g_hw.context_destroy();
+        net_end(0);
+        if (g_vk) vk_context_destroy();
+        else if (g_use_hw && g_hw.context_destroy) g_hw.context_destroy();
         fn_unload_game();
         fn_deinit();
     }
+    if (g_vk) vk_deinit(); /* sebelum dlclose */
     if (g_core) { dlclose(g_core); g_core = NULL; }
     if (g_dpy != EGL_NO_DISPLAY) {
         eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -535,9 +665,9 @@ Java_com_doa_ps1_RetroBridge_start(JNIEnv *env, jobject thiz,
     copy_jstr(env, gamePath, g_game_path, sizeof(g_game_path));
     copy_jstr(env, sysDir, g_sys_dir, sizeof(g_sys_dir));
     copy_jstr(env, saveDir, g_save_dir, sizeof(g_save_dir));
+    g_vk = strstr(g_core_path, "mednafen_psx_hw") != NULL;
     /* State tiap core tidak kompatibel, jadi dipisah */
-    snprintf(g_state_path, sizeof(g_state_path), "%s/%s", g_save_dir,
-             strstr(g_core_path, "swanstation") ? "doa_swan.state" : "doa_quick.state");
+    snprintf(g_state_path, sizeof(g_state_path), "%s/%s.state", g_save_dir, state_name());
 
     pthread_mutex_lock(&g_cheat_lock);
     g_cheat_dirty = true; /* core baru: kirim ulang cheat */
@@ -607,6 +737,34 @@ Java_com_doa_ps1_RetroBridge_setCheats(JNIEnv *env, jobject thiz, jobjectArray c
 }
 
 JNIEXPORT void JNICALL
+Java_com_doa_ps1_RetroBridge_startNetplay(JNIEnv *env, jobject thiz, jint fd, jboolean host) {
+    (void)env; (void)thiz;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    struct timeval tv = { 60, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    pthread_mutex_lock(&g_net_lock);
+    g_net_fd = fd;
+    g_net_host = host;
+    g_net_status = 1;
+    pthread_mutex_unlock(&g_net_lock);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_doa_ps1_RetroBridge_netStatus(JNIEnv *env, jobject thiz) {
+    (void)env; (void)thiz;
+    int status = g_net_status;
+    if (status < 0) g_net_status = 0; /* laporkan sekali saja */
+    return status;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_doa_ps1_RetroBridge_netActive(JNIEnv *env, jobject thiz) {
+    (void)env; (void)thiz;
+    return g_net_status > 0;
+}
+
+JNIEXPORT void JNICALL
 Java_com_doa_ps1_RetroBridge_setButtons(JNIEnv *env, jobject thiz, jint mask) {
     (void)env; (void)thiz;
     g_buttons = mask;
@@ -625,7 +783,7 @@ Java_com_doa_ps1_RetroBridge_reset(JNIEnv *env, jobject thiz) {
 }
 
 static void set_slot_path(int slot) {
-    const char *name = strstr(g_core_path, "swanstation") ? "doa_swan" : "doa_quick";
+    const char *name = state_name();
     if (slot <= 1)
         snprintf(g_state_path, sizeof(g_state_path), "%s/%s.state", g_save_dir, name);
     else
@@ -659,6 +817,10 @@ Java_com_doa_ps1_RetroBridge_stop(JNIEnv *env, jobject thiz) {
     (void)thiz;
     if (!g_running) return;
     g_running = false;
+    /* Bangunkan thread emulator yang sedang menunggu jaringan */
+    pthread_mutex_lock(&g_net_lock);
+    if (g_net_fd >= 0) shutdown(g_net_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_net_lock);
     pthread_join(g_thread, NULL);
     if (g_cb_obj) { (*env)->DeleteGlobalRef(env, g_cb_obj); g_cb_obj = NULL; }
 }
