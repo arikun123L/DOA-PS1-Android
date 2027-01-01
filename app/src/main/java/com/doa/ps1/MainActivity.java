@@ -512,4 +512,207 @@ public class MainActivity extends Activity {
     }
 
     private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().densi
+                return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private void hideSystemUI() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemUI();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        bridge.setPaused(true);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemUI();
+        bridge.setPaused(false);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (gameStarted) {
+            bridge.stop();
+            bridge.releaseAudio();
+            gameStarted = false;
+        }
+    }
+
+    static class GamepadView extends View {
+        interface Listener { void onButtonsChanged(int mask); }
+
+        private static final int BIT_B = 0;
+        private static final int BIT_Y = 1;
+        private static final int BIT_SELECT = 2;
+        private static final int BIT_START = 3;
+        private static final int BIT_UP = 4;
+        private static final int BIT_DOWN = 5;
+        private static final int BIT_LEFT = 6;
+        private static final int BIT_RIGHT = 7;
+        private static final int BIT_A = 8;
+        private static final int BIT_X = 9;
+        private static final int BIT_L1 = 10;
+        private static final int BIT_R1 = 11;
+        private static final int BIT_L2 = 12;
+        private static final int BIT_R2 = 13;
+
+        private final Listener listener;
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int lastMask = 0;
+
+        private float dpadX, dpadY, dpadR;
+        private float btnCX, btnCY, btnR, btnSpread;
+        private final RectF rL2 = new RectF(), rL1 = new RectF(), rR1 = new RectF(), rR2 = new RectF();
+        private final RectF rSel = new RectF(), rSta = new RectF();
+
+        GamepadView(Context ctx, Listener listener) {
+            super(ctx);
+            this.listener = listener;
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(3f);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            float unit = Math.min(w, h);
+            float margin = unit * 0.05f;
+            dpadR = unit * 0.19f;
+            dpadX = margin + dpadR;
+            dpadY = h - margin - dpadR;
+
+            btnR = unit * 0.075f;
+            btnSpread = unit * 0.135f;
+            btnCX = w - margin - btnSpread - btnR;
+            btnCY = h - margin - btnSpread - btnR;
+
+            float bw = unit * 0.18f, bh = unit * 0.095f;
+            rL2.set(margin, margin, margin + bw, margin + bh);
+            rL1.set(margin, margin + bh + margin * 0.5f, margin + bw, margin + bh * 2 + margin * 0.5f);
+            rR2.set(w - margin - bw, margin, w - margin, margin + bh);
+            rR1.set(w - margin - bw, margin + bh + margin * 0.5f, w - margin, margin + bh * 2 + margin * 0.5f);
+
+            float sw = unit * 0.16f, sh = unit * 0.075f;
+            rSel.set(w * 0.5f - sw - margin * 0.5f, h - sh - margin * 0.6f, w * 0.5f - margin * 0.5f, h - margin * 0.6f);
+            rSta.set(w * 0.5f + margin * 0.5f, h - sh - margin * 0.6f, w * 0.5f + sw + margin * 0.5f, h - margin * 0.6f);
+            text.setTextSize(unit * 0.048f);
+        }
+
+        private void drawCircleBtn(Canvas c, float cx, float cy, float r, String label, int activeColor, boolean active) {
+            fill.setColor(active ? Color.argb(180, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
+                                 : Color.argb(95, 25, 25, 35));
+            c.drawCircle(cx, cy, r, fill);
+            stroke.setColor(Color.argb(170, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor)));
+            c.drawCircle(cx, cy, r, stroke);
+            text.setColor(Color.argb(230, 255, 255, 255));
+            Paint.FontMetrics fm = text.getFontMetrics();
+            c.drawText(label, cx, cy - (fm.ascent + fm.descent) * 0.5f, text);
+        }
+
+        private void drawRectBtn(Canvas c, RectF r, String label, boolean active) {
+            fill.setColor(active ? Color.argb(185, 220, 60, 80) : Color.argb(95, 25, 25, 35));
+            c.drawRoundRect(r, 16f, 16f, fill);
+            stroke.setColor(Color.argb(150, 220, 220, 235));
+            c.drawRoundRect(r, 16f, 16f, stroke);
+            text.setColor(Color.argb(225, 255, 255, 255));
+            Paint.FontMetrics fm = text.getFontMetrics();
+            c.drawText(label, r.centerX(), r.centerY() - (fm.ascent + fm.descent) * 0.5f, text);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            fill.setColor(Color.argb(85, 25, 25, 35));
+            c.drawCircle(dpadX, dpadY, dpadR, fill);
+            stroke.setColor(Color.argb(140, 220, 220, 235));
+            c.drawCircle(dpadX, dpadY, dpadR, stroke);
+
+            float dOff = dpadR * 0.52f;
+            float dr = dpadR * 0.30f;
+            drawCircleBtn(c, dpadX, dpadY - dOff, dr, "▲", Color.WHITE, (lastMask & (1 << BIT_UP)) != 0);
+            drawCircleBtn(c, dpadX, dpadY + dOff, dr, "▼", Color.WHITE, (lastMask & (1 << BIT_DOWN)) != 0);
+            drawCircleBtn(c, dpadX - dOff, dpadY, dr, "◀", Color.WHITE, (lastMask & (1 << BIT_LEFT)) != 0);
+            drawCircleBtn(c, dpadX + dOff, dpadY, dr, "▶", Color.WHITE, (lastMask & (1 << BIT_RIGHT)) != 0);
+
+            drawCircleBtn(c, btnCX, btnCY - btnSpread, btnR, "△", Color.rgb(60, 210, 140), (lastMask & (1 << BIT_X)) != 0);
+            drawCircleBtn(c, btnCX + btnSpread, btnCY, btnR, "○", Color.rgb(240, 85, 95), (lastMask & (1 << BIT_A)) != 0);
+            drawCircleBtn(c, btnCX, btnCY + btnSpread, btnR, "✕", Color.rgb(95, 165, 255), (lastMask & (1 << BIT_B)) != 0);
+            drawCircleBtn(c, btnCX - btnSpread, btnCY, btnR, "□", Color.rgb(225, 120, 220), (lastMask & (1 << BIT_Y)) != 0);
+
+            drawRectBtn(c, rL2, "L2", (lastMask & (1 << BIT_L2)) != 0);
+            drawRectBtn(c, rL1, "L1", (lastMask & (1 << BIT_L1)) != 0);
+            drawRectBtn(c, rR2, "R2", (lastMask & (1 << BIT_R2)) != 0);
+            drawRectBtn(c, rR1, "R1", (lastMask & (1 << BIT_R1)) != 0);
+            drawRectBtn(c, rSel, "SELECT", (lastMask & (1 << BIT_SELECT)) != 0);
+            drawRectBtn(c, rSta, "START", (lastMask & (1 << BIT_START)) != 0);
+        }
+
+        private boolean hitCircle(float x, float y, float cx, float cy, float r) {
+            float dx = x - cx, dy = y - cy;
+            return dx * dx + dy * dy <= r * r;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            int action = e.getActionMasked();
+            int upIdx = (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP)
+                    ? e.getActionIndex() : -1;
+            int mask = 0;
+
+            if (action != MotionEvent.ACTION_CANCEL) {
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    if (i == upIdx) continue;
+                    float x = e.getX(i);
+                    float y = e.getY(i);
+
+                    float dx = x - dpadX, dy = y - dpadY;
+                    if (dx * dx + dy * dy <= (dpadR * 1.25f) * (dpadR * 1.25f)) {
+                        float dead = dpadR * 0.25f;
+                        if (dy < -dead) mask |= (1 << BIT_UP);
+                        if (dy > dead) mask |= (1 << BIT_DOWN);
+                        if (dx < -dead) mask |= (1 << BIT_LEFT);
+                        if (dx > dead) mask |= (1 << BIT_RIGHT);
+                    }
+
+                    float hitR = btnR * 1.35f;
+                    if (hitCircle(x, y, btnCX, btnCY - btnSpread, hitR)) mask |= (1 << BIT_X);
+                    if (hitCircle(x, y, btnCX + btnSpread, btnCY, hitR)) mask |= (1 << BIT_A);
+                    if (hitCircle(x, y, btnCX, btnCY + btnSpread, hitR)) mask |= (1 << BIT_B);
+                    if (hitCircle(x, y, btnCX - btnSpread, btnCY, hitR)) mask |= (1 << BIT_Y);
+
+                    if (rL2.contains(x, y)) mask |= (1 << BIT_L2);
+                    if (rL1.contains(x, y)) mask |= (1 << BIT_L1);
+                    if (rR2.contains(x, y)) mask |= (1 << BIT_R2);
+                    if (rR1.contains(x, y)) mask |= (1 << BIT_R1);
+                    if (rSel.contains(x, y)) mask |= (1 << BIT_SELECT);
+                    if (rSta.contains(x, y)) mask |= (1 << BIT_START);
+                }
+            }
+
+            if (mask != lastMask) {
+                lastMask = mask;
+                listener.onButtonsChanged(mask);
+                invalidate();
+            }
+            return true;
+        }
+    }
+}
