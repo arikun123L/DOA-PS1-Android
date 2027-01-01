@@ -26,7 +26,7 @@ class RetroBridge {
     native void loadState(int slot);
     native int takeFrameCount();
     native void stop();
-    native void startNetplay(int fd, boolean host);
+    native void startNetplay(int fd, boolean host, int delay);
     native int netStatus();
     native boolean netActive();
     native void setCheats(String[] codes);
