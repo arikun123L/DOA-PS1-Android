@@ -273,7 +273,10 @@ void vk_frame(bool has_image, unsigned w, unsigned h) {
     uint32_t index = 0;
     bool show = false;
     static unsigned ticks;
-    if (ticks++ % 300 == 0)
+    static unsigned last_h;
+    bool changed = h != last_h;
+    last_h = h;
+    if (ticks++ % 120 == 0 || changed)
         LOGE("vk: gambar=%d core=%d chain=%d layar=%ux%u frame=%ux%u format=%d",
              has_image, has_core_img, chain != VK_NULL_HANDLE,
              extent.width, extent.height, w, h,
@@ -285,7 +288,7 @@ void vk_frame(bool has_image, unsigned w, unsigned h) {
             vkResetFences(dev, 1, &fence);
             show = true;
         } else {
-            if (ticks % 300 == 1) LOGE("vk: acquire=%d", (int)r);
+            if (ticks % 120 == 1) LOGE("vk: acquire=%d", (int)r);
             if (r == VK_ERROR_OUT_OF_DATE_KHR) { /* layar berubah, buat ulang */
                 vkDeviceWaitIdle(dev);
                 vkDestroySwapchainKHR(dev, chain, NULL);
