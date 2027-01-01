@@ -272,12 +272,26 @@ void vk_frame(bool has_image, unsigned w, unsigned h) {
     if (!dev) return;
     uint32_t index = 0;
     bool show = false;
+    static unsigned ticks;
+    if (ticks++ % 300 == 0)
+        LOGE("vk: gambar=%d core=%d chain=%d layar=%ux%u frame=%ux%u format=%d",
+             has_image, has_core_img, chain != VK_NULL_HANDLE,
+             extent.width, extent.height, w, h,
+             has_core_img ? (int)core_img.create_info.format : 0);
     if (has_image && has_core_img && chain) {
         VkResult r = vkAcquireNextImageKHR(dev, chain, UINT64_MAX, VK_NULL_HANDLE, fence, &index);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
             vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
             vkResetFences(dev, 1, &fence);
             show = true;
+        } else {
+            if (ticks % 300 == 1) LOGE("vk: acquire=%d", (int)r);
+            if (r == VK_ERROR_OUT_OF_DATE_KHR) { /* layar berubah, buat ulang */
+                vkDeviceWaitIdle(dev);
+                vkDestroySwapchainKHR(dev, chain, NULL);
+                chain = VK_NULL_HANDLE;
+                if (!create_chain()) LOGE("Swapchain gagal dibuat ulang");
+            }
         }
     }
 
