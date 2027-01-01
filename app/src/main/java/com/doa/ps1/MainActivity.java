@@ -2,24 +2,15 @@ package com.doa.ps1;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ContentResolver;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.database.Cursor;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
-import android.graphics.Typeface;
-import android.media.AudioAttributes;
-import android.media.AudioFormat;
-import android.media.AudioTrack;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.provider.DocumentsContract;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -31,139 +22,76 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
-
-class RetroBridge {
-    static {
-        System.loadLibrary("retro_bridge");
-    }
-
-    private AudioTrack track;
-    private int currentRate = 0;
-
-    native boolean start(String corePath, String gamePath, String sysDir, String saveDir);
-    native void setSurface(Object surface);
-    native void setOption(String key, String value);
-    native void setButtons(int mask);
-    native void setPaused(boolean paused);
-    native void reset();
-    native void saveState();
-    native void loadState();
-    native void stop();
-
-    synchronized void initAudio(int sampleRate) {
-        if (sampleRate <= 0) sampleRate = 44100;
-        if (track != null && currentRate == sampleRate) return;
-        releaseAudio();
-        int minBuf = AudioTrack.getMinBufferSize(sampleRate,
-                AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        track = new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build())
-                .setAudioFormat(new AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build())
-                .setBufferSizeInBytes(Math.max(minBuf, (sampleRate / 12) * 4))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
-        track.play();
-        currentRate = sampleRate;
-    }
-
-    void writeAudio(short[] samples, int count) {
-        AudioTrack t = track;
-        if (t != null && count > 0) t.write(samples, 0, count, AudioTrack.WRITE_BLOCKING);
-    }
-
-    synchronized void releaseAudio() {
-        if (track != null) {
-            try { track.stop(); } catch (Exception ignored) {}
-            try { track.release(); } catch (Exception ignored) {}
-            track = null;
-            currentRate = 0;
-        }
-    }
-}
 
 public class MainActivity extends Activity {
-    private static final int REQ_PICK_FOLDER = 101;
+    private static final int REQ_FOLDER = 101;
     private static final String PREFS = "doa_prefs";
-    private static final String KEY_GAME_PATH = "game_path";
+    private static final String KEY_GAME = "game_path";
 
     private final RetroBridge bridge = new RetroBridge();
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private SurfaceView surfaceView;
-    private GamepadView gamepadView;
-    private LinearLayout launcherOverlay;
-    private LinearLayout topBar;
-    private TextView statusText;
+    private GamepadView pad;
+    private LinearLayout launcher, topBar;
+    private TextView status, fpsText;
     private Button pickBtn;
-
-    private boolean gameStarted = false;
-    private boolean surfaceReady = false;
+    private Thread startThread;
+    private String pendingGame;
+    private boolean gameStarted, surfaceReady;
     private volatile boolean usingSwan = true;
-    private String pendingGamePath = null;
-    private Thread startThread = null;
+
+    private final Runnable fpsTick = new Runnable() {
+        @Override
+        public void run() {
+            int frames = bridge.takeFrameCount();
+            fpsText.setText("FPS " + frames + (usingSwan ? " | SwanStation" : " | PCSX"));
+            handler.postDelayed(this, 1000);
+        }
+    };
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        hideSystemUI();        
-        if (android.os.Build.VERSION.SDK_INT >= 28) {
+        if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams wlp = getWindow().getAttributes();
             wlp.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(wlp);
         }
+        hideSystemUI();
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
         surfaceView = new SurfaceView(this) {
             @Override
-            protected void onMeasure(int widthSpec, int heightSpec) {
-                int w = MeasureSpec.getSize(widthSpec);
-                int h = MeasureSpec.getSize(heightSpec);
+            protected void onMeasure(int ws, int hs) {
+                int w = MeasureSpec.getSize(ws), h = MeasureSpec.getSize(hs);
                 float ratio = usingSwan ? GraphicsSettings.displayRatio(getContext()) : 4f / 3f;
-                int targetW = (int) (h * ratio);
-                int targetH = h;
-                if (targetW > w) {
-                    targetW = w;
-                    targetH = (int) (w / ratio);
+                int tw = (int) (h * ratio), th = h;
+                if (tw > w) {
+                    tw = w;
+                    th = (int) (w / ratio);
                 }
-                setMeasuredDimension(targetW, targetH);
+                setMeasuredDimension(tw, th);
             }
         };
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER));
-
+        root.addView(surfaceView, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
                 surfaceReady = true;
                 bridge.setSurface(holder.getSurface());
-                if (pendingGamePath != null && !gameStarted) {
-                    String path = pendingGamePath;
-                    pendingGamePath = null;
+                if (pendingGame != null) {
+                    String path = pendingGame;
+                    pendingGame = null;
                     startCore(path);
                 }
             }
 
             @Override
-            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
                 bridge.setSurface(holder.getSurface());
             }
 
@@ -174,289 +102,179 @@ public class MainActivity extends Activity {
             }
         });
 
-        gamepadView = new GamepadView(this, bridge::setButtons);
-        gamepadView.setVisibility(View.GONE);
-        root.addView(gamepadView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        pad = new GamepadView(this, bridge::setButtons);
+        root.addView(pad, new FrameLayout.LayoutParams(-1, -1));
 
-        topBar = buildTopBar();
-        topBar.setVisibility(View.GONE);
-        FrameLayout.LayoutParams tbLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+        topBar = new LinearLayout(this);
+        topBar.addView(button("SAVE", v -> {
+            bridge.saveState(AppSettings.slot(this));
+            toast("Simpan slot " + AppSettings.slot(this));
+        }));
+        topBar.addView(button("LOAD", v -> {
+            bridge.loadState(AppSettings.slot(this));
+            toast("Muat slot " + AppSettings.slot(this));
+        }));
+        topBar.addView(button("FF", v -> {
+            bridge.setFastForward(!bridge.isFastForward());
+            toast(bridge.isFastForward() ? "Fast forward aktif" : "Fast forward mati");
+        }));
+        topBar.addView(button("MENU", v -> showMenu()));
+        root.addView(topBar, new FrameLayout.LayoutParams(-2, -2,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        fpsText = new TextView(this);
+        fpsText.setTextColor(Color.GREEN);
+        fpsText.setTextSize(11f);
+        FrameLayout.LayoutParams fpsLp = new FrameLayout.LayoutParams(-2, -2,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        tbLp.topMargin = dp(6);
-        root.addView(topBar, tbLp);
+        fpsLp.topMargin = dp(40);
+        root.addView(fpsText, fpsLp);
 
-        launcherOverlay = buildLauncherOverlay();
-        root.addView(launcherOverlay, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        launcher = new LinearLayout(this);
+        launcher.setOrientation(LinearLayout.VERTICAL);
+        launcher.setGravity(Gravity.CENTER);
+        launcher.setBackgroundColor(Color.rgb(16, 16, 24));
+        status = new TextView(this);
+        status.setTextColor(Color.WHITE);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(dp(24), dp(12), dp(24), dp(12));
+        status.setText("Pilih folder berisi game PS1 dan BIOS");
+        launcher.addView(status);
+        pickBtn = button("PILIH FOLDER DOA_PS1", v -> openPicker());
+        launcher.addView(pickBtn);
+        root.addView(launcher, new FrameLayout.LayoutParams(-1, -1));
 
         setContentView(root);
+        showGameUi(false);
 
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String saved = sp.getString(KEY_GAME_PATH, null);
+        String saved = prefs().getString(KEY_GAME, null);
         if (saved != null && new File(saved).exists()) {
-            showGameUi();
-            pendingGamePath = saved;
+            showGameUi(true);
+            pendingGame = saved;
         }
+        handler.post(fpsTick);
     }
 
-    private void showGameUi() {
-        launcherOverlay.setVisibility(View.GONE);
-        gamepadView.setVisibility(View.VISIBLE);
-        topBar.setVisibility(View.VISIBLE);
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
     }
 
-// === AKHIR BAGIAN 1 ===
-    private LinearLayout buildTopBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.addView(makeSmallBtn("SAVE", v -> {
-            bridge.saveState();
-            toast("State disimpan");
-        }));
-        bar.addView(makeSmallBtn("LOAD", v -> {
-            bridge.loadState();
-            toast("State dimuat");
-        }));
-        bar.addView(makeSmallBtn("MENU", v -> showMenu()));
-        return bar;
+    private void showGameUi(boolean game) {
+        launcher.setVisibility(game ? View.GONE : View.VISIBLE);
+        pad.setVisibility(game ? View.VISIBLE : View.GONE);
+        topBar.setVisibility(game ? View.VISIBLE : View.GONE);
+        fpsText.setVisibility(game && AppSettings.showFps(this) ? View.VISIBLE : View.GONE);
     }
 
-    private Button makeSmallBtn(String label, View.OnClickListener listener) {
+    private Button button(String label, View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(10f);
+        b.setTextSize(11f);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.argb(120, 30, 30, 40));
-        b.setPadding(dp(10), dp(2), dp(10), dp(2));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
-        lp.leftMargin = dp(4);
-        lp.rightMargin = dp(4);
+        b.setBackgroundColor(Color.argb(140, 60, 30, 50));
+        b.setPadding(dp(12), dp(4), dp(12), dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(34));
+        lp.setMargins(dp(4), dp(4), dp(4), 0);
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
         return b;
     }
 
     private void showMenu() {
-        String[] items = {
-                "Setting Grafis",
-                "Reset Game",
-                "Pilih Ulang Folder DOA_PS1",
-                "Sembunyikan / Tampilkan Tombol",
-                "Keluar"
-        };
+        String[] items = {"Lanjut Main", "Setting Grafis", "Setting Aplikasi", "Reset Game",
+                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Keluar"};
         new AlertDialog.Builder(this)
-                .setTitle("Dead or Alive (PS1)")
-                .setItems(items, (d, which) -> {
-                    if (which == 0) {
-                        if (!usingSwan) toast("PCSX aktif: setting grafis tidak berpengaruh, kecuali Filter Layar");
+                .setTitle("Pause")
+                .setItems(items, (d, i) -> {
+                    if (i == 1) {
                         GraphicsSettings.show(this, bridge::setOption, surfaceView::requestLayout);
-                    } else if (which == 1) bridge.reset();
-                    else if (which == 2) openFolderPicker();
-                    else if (which == 3) {
-                        gamepadView.setVisibility(
-                                gamepadView.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
-                    } else finish();
+                    } else if (i == 2) {
+                        AppSettings.show(this, bridge, pad, () -> showGameUi(true));
+                    } else if (i == 3) {
+                        bridge.reset();
+                    } else if (i == 4) {
+                        openPicker();
+                    } else if (i == 5) {
+                        pad.setVisibility(pad.getVisibility() == View.VISIBLE
+                                ? View.GONE : View.VISIBLE);
+                    } else if (i == 6) {
+                        finish();
+                    }
                 })
                 .show();
     }
 
-    private LinearLayout buildLauncherOverlay() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER);
-        box.setBackgroundColor(Color.rgb(16, 16, 24));
-        box.setPadding(dp(32), dp(24), dp(32), dp(24));
-
-        TextView title = new TextView(this);
-        title.setText("DEAD OR ALIVE (PS1)");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(24f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        box.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText("Pilih folder DOA_PS1 yang berisi file game\n(.bin/.cue, .chd, .iso, .pbp, atau .zip).\nTaruh juga BIOS PS1 (mis. SCPH5501.BIN) di folder yang sama.");
-        sub.setTextColor(Color.rgb(190, 195, 210));
-        sub.setTextSize(13f);
-        sub.setGravity(Gravity.CENTER);
-        sub.setPadding(0, dp(10), 0, dp(20));
-        box.addView(sub);
-
-        pickBtn = new Button(this);
-        pickBtn.setText("PILIH FOLDER DOA_PS1");
-        pickBtn.setTextColor(Color.WHITE);
-        pickBtn.setBackgroundColor(Color.rgb(200, 35, 55));
-        pickBtn.setPadding(dp(24), dp(12), dp(24), dp(12));
-        pickBtn.setOnClickListener(v -> openFolderPicker());
-        box.addView(pickBtn);
-
-        statusText = new TextView(this);
-        statusText.setTextColor(Color.rgb(255, 210, 90));
-        statusText.setTextSize(13f);
-        statusText.setGravity(Gravity.CENTER);
-        statusText.setPadding(0, dp(16), 0, 0);
-        box.addView(statusText);
-
-        return box;
+    @Override
+    public void onBackPressed() {
+        if (launcher.getVisibility() == View.VISIBLE) super.onBackPressed();
+        else showMenu();
     }
 
-    private void openFolderPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        startActivityForResult(intent, REQ_PICK_FOLDER);
+    private void openPicker() {
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER);
     }
 
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_PICK_FOLDER && resultCode == RESULT_OK
-                && data != null && data.getData() != null) {
-            importFolder(data.getData());
-        }
-    }
-
-    private void importFolder(Uri treeUri) {
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != REQ_FOLDER || result != RESULT_OK || data == null) return;
+        Uri tree = data.getData();
         stopCore();
-        pendingGamePath = null;
-        launcherOverlay.setVisibility(View.VISIBLE);
-        gamepadView.setVisibility(View.GONE);
-        topBar.setVisibility(View.GONE);
+        showGameUi(false);
         pickBtn.setEnabled(false);
-        statusText.setText("Memeriksa folder DOA_PS1...");
-
+        status.setText("Memeriksa folder...");
         new Thread(() -> {
             try {
-                File gameDir = new File(getFilesDir(), "game");
-                File sysDir = new File(getFilesDir(), "system");
-                cleanDir(gameDir);
-                gameDir.mkdirs();
-                sysDir.mkdirs();
-
-                ContentResolver cr = getContentResolver();
-                Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
-                        treeUri, DocumentsContract.getTreeDocumentId(treeUri));
-
-                List<String> docIds = new ArrayList<>();
-                List<String> docNames = new ArrayList<>();
-                try (Cursor c = cr.query(childrenUri, new String[]{
-                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME
-                }, null, null, null)) {
-                    if (c != null) {
-                        while (c.moveToNext()) {
-                            docIds.add(c.getString(0));
-                            docNames.add(c.getString(1));
-                        }
-                    }
-                }
-
-                boolean foundRarOr7z = false;
-                for (int i = 0; i < docIds.size(); i++) {
-                    String name = docNames.get(i);
-                    if (name == null) continue;
-                    String lower = name.toLowerCase(Locale.ROOT);
-                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docIds.get(i));
-
-                    if (lower.endsWith(".rar") || lower.endsWith(".7z")) {
-                        foundRarOr7z = true;
-                        continue;
-                    }
-
-                    boolean isBios = (lower.startsWith("scph") && lower.endsWith(".bin"))
-                            || lower.equals("psxonpsp660.bin");
-                    if (isBios) {
-                        setStatus("Menyalin BIOS: " + name);
-                        copyUriToFile(cr, fileUri, new File(sysDir, name));
-                        File lowerCopy = new File(sysDir, lower);
-                        if (!lowerCopy.exists()) copyUriToFile(cr, fileUri, lowerCopy);
-                        continue;
-                    }
-
-                    if (lower.endsWith(".zip")) {
-                        setStatus("Mengekstrak: " + name + "...");
-                        unzipUri(cr, fileUri, gameDir);
-                        continue;
-                    }
-
-                    if (lower.matches(".*\\.(bin|cue|iso|chd|pbp|img|ccd|sub|m3u)")) {
-                        setStatus("Menyalin: " + name + "...");
-                        copyUriToFile(cr, fileUri, new File(gameDir, name));
-                    }
-                }
-
-                File chosen = pickBestGameFile(gameDir);
-                if (chosen == null) {
-                    String msg = foundRarOr7z
-                            ? "File masih .rar / .7z! Ekstrak dulu pakai ZArchiver ke folder DOA_PS1."
-                            : "Tidak ditemukan file game PS1 (.cue/.bin/.chd/.iso/.pbp) di folder ini.";
-                    runOnUiThread(() -> {
-                        pickBtn.setEnabled(true);
-                        statusText.setText(msg);
-                    });
-                    return;
-                }
-
-                getSharedPreferences(PREFS, MODE_PRIVATE)
-                        .edit().putString(KEY_GAME_PATH, chosen.getAbsolutePath()).apply();
-
+                File game = GameImporter.run(getContentResolver(), tree, getFilesDir(),
+                        msg -> runOnUiThread(() -> status.setText(msg)));
+                prefs().edit().putString(KEY_GAME, game.getAbsolutePath()).apply();
                 runOnUiThread(() -> {
                     pickBtn.setEnabled(true);
-                    statusText.setText("");
-                    showGameUi();
-                    if (surfaceReady) startCore(chosen.getAbsolutePath());
-                    else pendingGamePath = chosen.getAbsolutePath();
+                    showGameUi(true);
+                    if (surfaceReady) startCore(game.getAbsolutePath());
+                    else pendingGame = game.getAbsolutePath();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     pickBtn.setEnabled(true);
-                    statusText.setText("Gagal membaca folder: " + e.getMessage());
+                    status.setText("Gagal: " + e.getMessage());
                 });
             }
         }).start();
     }
 
-// === AKHIR BAGIAN 2 ===
-        private String corePath(String name) {
+    private String corePath(String name) {
         return new File(getApplicationInfo().nativeLibraryDir,
                 "lib" + name + "_libretro_android.so").getAbsolutePath();
     }
 
-    private void startCore(String gamePath) {
+    private void startCore(String game) {
         if (gameStarted) return;
         gameStarted = true;
         usingSwan = true;
         surfaceView.requestLayout();
-        File sysDir = new File(getFilesDir(), "system");
-        File saveDir = new File(getFilesDir(), "saves");
-        sysDir.mkdirs();
-        saveDir.mkdirs();
+        File sys = new File(getFilesDir(), "system");
+        File saves = new File(getFilesDir(), "saves");
+        sys.mkdirs();
+        saves.mkdirs();
         GraphicsSettings.applyAll(this, bridge::setOption);
-
+        AppSettings.applyAll(this, bridge, pad);
         startThread = new Thread(() -> {
-            boolean ok = bridge.start(corePath("swanstation"), gamePath,
-                    sysDir.getAbsolutePath(), saveDir.getAbsolutePath());
+            boolean ok = bridge.start(corePath("swanstation"), game,
+                    sys.getAbsolutePath(), saves.getAbsolutePath());
             if (!ok) {
                 usingSwan = false;
-                ok = bridge.start(corePath("pcsx_rearmed"), gamePath,
-                        sysDir.getAbsolutePath(), saveDir.getAbsolutePath());
+                ok = bridge.start(corePath("pcsx_rearmed"), game,
+                        sys.getAbsolutePath(), saves.getAbsolutePath());
                 if (ok) runOnUiThread(() -> {
                     surfaceView.requestLayout();
-                    toast("SwanStation gagal (cek BIOS). Memakai PCSX.");
+                    toast("SwanStation gagal, memakai PCSX");
                 });
             }
             if (!ok) runOnUiThread(() -> {
                 gameStarted = false;
-                launcherOverlay.setVisibility(View.VISIBLE);
-                gamepadView.setVisibility(View.GONE);
-                topBar.setVisibility(View.GONE);
-                statusText.setText("Gagal memuat game. Pastikan file PS1 valid (coba .chd atau .bin/.cue lengkap).");
+                showGameUi(false);
+                status.setText("Gagal memuat game");
             });
         });
         startThread.start();
@@ -470,65 +288,7 @@ public class MainActivity extends Activity {
         bridge.stop();
         bridge.releaseAudio();
         gameStarted = false;
-    }
-
-    private File pickBestGameFile(File dir) {
-        File[] files = dir.listFiles();
-        if (files == null) return null;
-        String[] exts = {".m3u", ".cue", ".chd", ".pbp", ".iso", ".img"};
-        for (String ext : exts) {
-            for (File f : files) {
-                if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(ext)) return f;
-            }
-        }
-        File largestBin = null;
-        for (File f : files) {
-            String n = f.getName().toLowerCase(Locale.ROOT);
-            if (f.isFile() && n.endsWith(".bin") && !n.startsWith("scph")) {
-                if (largestBin == null || f.length() > largestBin.length()) largestBin = f;
-            }
-        }
-        return largestBin;
-    }
-
-    private void copyUriToFile(ContentResolver cr, Uri uri, File dst) throws Exception {
-        byte[] buf = new byte[65536];
-        try (InputStream in = cr.openInputStream(uri);
-             OutputStream out = new FileOutputStream(dst)) {
-            if (in == null) return;
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        }
-    }
-
-    private void unzipUri(ContentResolver cr, Uri uri, File outDir) throws Exception {
-        byte[] buf = new byte[65536];
-        try (InputStream in = cr.openInputStream(uri);
-             ZipInputStream zis = new ZipInputStream(in)) {
-            ZipEntry entry;
-            while ((entry = zis.getNextEntry()) != null) {
-                if (entry.isDirectory()) continue;
-                File outFile = new File(outDir, new File(entry.getName()).getName());
-                try (OutputStream out = new FileOutputStream(outFile)) {
-                    int n;
-                    while ((n = zis.read(buf)) > 0) out.write(buf, 0, n);
-                }
-                zis.closeEntry();
-            }
-        }
-    }
-
-    private void cleanDir(File dir) {
-        File[] list = dir.listFiles();
-        if (list == null) return;
-        for (File f : list) {
-            if (f.isDirectory()) cleanDir(f);
-            else f.delete();
-        }
-    }
-
-    private void setStatus(String msg) {
-        runOnUiThread(() -> statusText.setText(msg));
+        pendingGame = null;
     }
 
     private void toast(String msg) {
@@ -549,10 +309,12 @@ public class MainActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_FULLSCREEN);
     }
 
+    // Dialog mengambil fokus, jadi game otomatis pause
     @Override
-    public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) hideSystemUI();
+    public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        bridge.setPaused(!focus);
+        if (focus) hideSystemUI();
     }
 
     @Override
@@ -562,174 +324,9 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        hideSystemUI();
-        bridge.setPaused(false);
-    }
-
-    @Override
     protected void onDestroy() {
         super.onDestroy();
+        handler.removeCallbacks(fpsTick);
         stopCore();
-    }
-
-// === AKHIR BAGIAN 3 ===
-        static class GamepadView extends View {
-        interface Listener { void onButtonsChanged(int mask); }
-
-        private static final int BIT_B = 0, BIT_Y = 1, BIT_SELECT = 2, BIT_START = 3;
-        private static final int BIT_UP = 4, BIT_DOWN = 5, BIT_LEFT = 6, BIT_RIGHT = 7;
-        private static final int BIT_A = 8, BIT_X = 9, BIT_L1 = 10, BIT_R1 = 11;
-        private static final int BIT_L2 = 12, BIT_R2 = 13;
-
-        private final Listener listener;
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private int lastMask = 0;
-
-        private float dpadX, dpadY, dpadR;
-        private float btnCX, btnCY, btnR, btnSpread;
-        private final RectF rL2 = new RectF(), rL1 = new RectF(), rR1 = new RectF(), rR2 = new RectF();
-        private final RectF rSel = new RectF(), rSta = new RectF();
-
-        GamepadView(Context ctx, Listener listener) {
-            super(ctx);
-            this.listener = listener;
-            stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(3f);
-            text.setTextAlign(Paint.Align.CENTER);
-            text.setTypeface(Typeface.DEFAULT_BOLD);
-        }
-
-        @Override
-        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-            float unit = Math.min(w, h);
-            float margin = unit * 0.05f;
-            dpadR = unit * 0.19f;
-            dpadX = margin + dpadR;
-            dpadY = h - margin - dpadR;
-
-            btnR = unit * 0.075f;
-            btnSpread = unit * 0.135f;
-            btnCX = w - margin - btnSpread - btnR;
-            btnCY = h - margin - btnSpread - btnR;
-
-            float bw = unit * 0.18f, bh = unit * 0.095f;
-            float y2 = margin + bh + margin * 0.5f;
-            rL2.set(margin, margin, margin + bw, margin + bh);
-            rL1.set(margin, y2, margin + bw, y2 + bh);
-            rR2.set(w - margin - bw, margin, w - margin, margin + bh);
-            rR1.set(w - margin - bw, y2, w - margin, y2 + bh);
-
-            float sw = unit * 0.16f, sh = unit * 0.075f;
-            float bottom = h - margin * 0.6f;
-            rSel.set(w * 0.5f - sw - margin * 0.5f, bottom - sh, w * 0.5f - margin * 0.5f, bottom);
-            rSta.set(w * 0.5f + margin * 0.5f, bottom - sh, w * 0.5f + sw + margin * 0.5f, bottom);
-            text.setTextSize(unit * 0.048f);
-        }
-
-        private boolean on(int bit) {
-            return (lastMask & (1 << bit)) != 0;
-        }
-
-        private void label(Canvas c, String s, float cx, float cy) {
-            Paint.FontMetrics fm = text.getFontMetrics();
-            c.drawText(s, cx, cy - (fm.ascent + fm.descent) * 0.5f, text);
-        }
-
-        private void circle(Canvas c, float cx, float cy, float r, String s, int color, int bit) {
-            int rr = Color.red(color), g = Color.green(color), b = Color.blue(color);
-            fill.setColor(on(bit) ? Color.argb(180, rr, g, b) : Color.argb(95, 25, 25, 35));
-            c.drawCircle(cx, cy, r, fill);
-            stroke.setColor(Color.argb(170, rr, g, b));
-            c.drawCircle(cx, cy, r, stroke);
-            text.setColor(Color.argb(230, 255, 255, 255));
-            label(c, s, cx, cy);
-        }
-
-        private void rect(Canvas c, RectF r, String s, int bit) {
-            fill.setColor(on(bit) ? Color.argb(185, 220, 60, 80) : Color.argb(95, 25, 25, 35));
-            c.drawRoundRect(r, 16f, 16f, fill);
-            stroke.setColor(Color.argb(150, 220, 220, 235));
-            c.drawRoundRect(r, 16f, 16f, stroke);
-            text.setColor(Color.argb(225, 255, 255, 255));
-            label(c, s, r.centerX(), r.centerY());
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            fill.setColor(Color.argb(85, 25, 25, 35));
-            c.drawCircle(dpadX, dpadY, dpadR, fill);
-            stroke.setColor(Color.argb(140, 220, 220, 235));
-            c.drawCircle(dpadX, dpadY, dpadR, stroke);
-
-            float o = dpadR * 0.52f, r = dpadR * 0.30f;
-            circle(c, dpadX, dpadY - o, r, "▲", Color.WHITE, BIT_UP);
-            circle(c, dpadX, dpadY + o, r, "▼", Color.WHITE, BIT_DOWN);
-            circle(c, dpadX - o, dpadY, r, "◀", Color.WHITE, BIT_LEFT);
-            circle(c, dpadX + o, dpadY, r, "▶", Color.WHITE, BIT_RIGHT);
-
-            circle(c, btnCX, btnCY - btnSpread, btnR, "△", Color.rgb(60, 210, 140), BIT_X);
-            circle(c, btnCX + btnSpread, btnCY, btnR, "○", Color.rgb(240, 85, 95), BIT_A);
-            circle(c, btnCX, btnCY + btnSpread, btnR, "✕", Color.rgb(95, 165, 255), BIT_B);
-            circle(c, btnCX - btnSpread, btnCY, btnR, "□", Color.rgb(225, 120, 220), BIT_Y);
-
-            rect(c, rL2, "L2", BIT_L2);
-            rect(c, rL1, "L1", BIT_L1);
-            rect(c, rR2, "R2", BIT_R2);
-            rect(c, rR1, "R1", BIT_R1);
-            rect(c, rSel, "SELECT", BIT_SELECT);
-            rect(c, rSta, "START", BIT_START);
-        }
-
-        private boolean hit(float x, float y, float cx, float cy, float r) {
-            float dx = x - cx, dy = y - cy;
-            return dx * dx + dy * dy <= r * r;
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent e) {
-            int action = e.getActionMasked();
-            int upIdx = (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP)
-                    ? e.getActionIndex() : -1;
-            int mask = 0;
-
-            if (action != MotionEvent.ACTION_CANCEL) {
-                for (int i = 0; i < e.getPointerCount(); i++) {
-                    if (i == upIdx) continue;
-                    float x = e.getX(i), y = e.getY(i);
-
-                    if (hit(x, y, dpadX, dpadY, dpadR * 1.25f)) {
-                        float dead = dpadR * 0.25f;
-                        if (y - dpadY < -dead) mask |= 1 << BIT_UP;
-                        if (y - dpadY > dead) mask |= 1 << BIT_DOWN;
-                        if (x - dpadX < -dead) mask |= 1 << BIT_LEFT;
-                        if (x - dpadX > dead) mask |= 1 << BIT_RIGHT;
-                    }
-
-                    float hr = btnR * 1.35f;
-                    if (hit(x, y, btnCX, btnCY - btnSpread, hr)) mask |= 1 << BIT_X;
-                    if (hit(x, y, btnCX + btnSpread, btnCY, hr)) mask |= 1 << BIT_A;
-                    if (hit(x, y, btnCX, btnCY + btnSpread, hr)) mask |= 1 << BIT_B;
-                    if (hit(x, y, btnCX - btnSpread, btnCY, hr)) mask |= 1 << BIT_Y;
-
-                    if (rL2.contains(x, y)) mask |= 1 << BIT_L2;
-                    if (rL1.contains(x, y)) mask |= 1 << BIT_L1;
-                    if (rR2.contains(x, y)) mask |= 1 << BIT_R2;
-                    if (rR1.contains(x, y)) mask |= 1 << BIT_R1;
-                    if (rSel.contains(x, y)) mask |= 1 << BIT_SELECT;
-                    if (rSta.contains(x, y)) mask |= 1 << BIT_START;
-                }
-            }
-
-            if (mask != lastMask) {
-                lastMask = mask;
-                listener.onButtonsChanged(mask);
-                invalidate();
-            }
-            return true;
-        }
     }
 }
