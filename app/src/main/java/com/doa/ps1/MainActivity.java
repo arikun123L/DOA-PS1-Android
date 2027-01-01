@@ -119,7 +119,13 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        hideSystemUI();
+        hideSystemUI();        
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams wlp = getWindow().getAttributes();
+            wlp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(wlp);
+        }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -129,8 +135,7 @@ public class MainActivity extends Activity {
             protected void onMeasure(int widthSpec, int heightSpec) {
                 int w = MeasureSpec.getSize(widthSpec);
                 int h = MeasureSpec.getSize(heightSpec);
-                boolean wide = usingSwan && GraphicsSettings.isWidescreen(getContext());
-                float ratio = wide ? 16f / 9f : 4f / 3f;
+                float ratio = usingSwan ? GraphicsSettings.displayRatio(getContext()) : 4f / 3f;
                 int targetW = (int) (h * ratio);
                 int targetH = h;
                 if (targetW > w) {
