@@ -86,12 +86,15 @@ static pthread_mutex_t g_cheat_lock = PTHREAD_MUTEX_INITIALIZER;
 static void (*fn_set_port)(unsigned, unsigned);
 
 /* Netplay lockstep: yang dikirim hanya tombol, host = P1, tamu = P2 */
-#define NET_DELAY 3 /* jeda input dalam frame */
-#define NET_MAGIC 0x444F4131u
+#define NET_MAX_DELAY 12 /* jeda input dalam frame */
+#define NET_MAGIC 0x444F4132u
+static int g_net_delay = 6;
+static unsigned g_net_stalls;
+static long g_net_worst;
 static int g_net_fd = -1;
 static bool g_net_host;
 static volatile int g_net_status; /* 0 mati, 1 menyambung, 2 aktif, -1 putus */
-static int32_t g_net_input[2], g_net_queue[NET_DELAY];
+static int32_t g_net_input[2], g_net_queue[NET_MAX_DELAY];
 static unsigned g_net_frame;
 static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -473,7 +476,7 @@ static void net_end(int status) {
 
 /* Host mengirim save state supaya kedua HP mulai dari titik yang sama */
 static bool net_handshake(void) {
-    uint32_t head[2] = { NET_MAGIC, (uint32_t)fn_serialize_size() };
+    uint32_t head[3] = { NET_MAGIC, (uint32_t)fn_serialize_size(), (uint32_t)g_net_delay };
     uint8_t ack = 1;
     if (g_net_host) {
         void *buf = malloc(head[1]);
@@ -485,8 +488,10 @@ static bool net_handshake(void) {
         free(buf);
         return ok;
     }
-    uint32_t got[2];
-    if (!net_io(got, sizeof(got), false) || got[0] != NET_MAGIC || got[1] != head[1]) return false;
+    uint32_t got[3];
+    if (!net_io(got, sizeof(got), false) || got[0] != NET_MAGIC || got[1] != head[1]
+            || got[2] < 1 || got[2] > NET_MAX_DELAY) return false;
+    g_net_delay = (int)got[2]; /* ikut setelan host */
     void *buf = malloc(got[1]);
     bool ok = buf && net_io(buf, got[1], false) && fn_unserialize(buf, got[1]);
     free(buf);
@@ -496,12 +501,25 @@ static bool net_handshake(void) {
 
 static bool net_exchange(void) {
     int32_t local = g_buttons, remote = 0;
-    unsigned slot = g_net_frame % NET_DELAY;
+    unsigned slot = g_net_frame % (unsigned)g_net_delay;
     int32_t mine = g_net_queue[slot];
     g_net_queue[slot] = local;
     if (!net_io(&local, sizeof(local), true)) return false;
-    /* NET_DELAY frame pertama kosong di kedua sisi */
-    if (g_net_frame >= NET_DELAY && !net_io(&remote, sizeof(remote), false)) return false;
+    /* Beberapa frame pertama (sebanyak delay) kosong di kedua sisi */
+    if (g_net_frame >= (unsigned)g_net_delay) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        if (!net_io(&remote, sizeof(remote), false)) return false;
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+        if (ms > 16) g_net_stalls++;
+        if (ms > g_net_worst) g_net_worst = ms;
+    }
+    if (g_net_frame && g_net_frame % 600 == 0) {
+        LOGI("net: delay=%d macet=%u/600 terlama=%ld ms", g_net_delay, g_net_stalls, g_net_worst);
+        g_net_stalls = 0;
+        g_net_worst = 0;
+    }
     g_net_input[g_net_host ? 0 : 1] = mine;
     g_net_input[g_net_host ? 1 : 0] = remote;
     g_net_frame++;
@@ -513,6 +531,8 @@ static void net_step(void) {
         if (!net_handshake()) { net_end(-1); return; }
         memset(g_net_queue, 0, sizeof(g_net_queue));
         g_net_frame = 0;
+        g_net_stalls = 0;
+        g_net_worst = 0;
         fn_set_port(1, 1); /* stik kedua */
         g_net_status = 2;
     }
@@ -737,7 +757,7 @@ Java_com_doa_ps1_RetroBridge_setCheats(JNIEnv *env, jobject thiz, jobjectArray c
 }
 
 JNIEXPORT void JNICALL
-Java_com_doa_ps1_RetroBridge_startNetplay(JNIEnv *env, jobject thiz, jint fd, jboolean host) {
+Java_com_doa_ps1_RetroBridge_startNetplay(JNIEnv *env, jobject thiz, jint fd, jboolean host, jint delay) {
     (void)env; (void)thiz;
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     struct timeval tv = { 60, 0 };
@@ -746,6 +766,7 @@ Java_com_doa_ps1_RetroBridge_startNetplay(JNIEnv *env, jobject thiz, jint fd, jb
     pthread_mutex_lock(&g_net_lock);
     g_net_fd = fd;
     g_net_host = host;
+    g_net_delay = delay < 1 ? 1 : delay > NET_MAX_DELAY ? NET_MAX_DELAY : delay;
     g_net_status = 1;
     pthread_mutex_unlock(&g_net_lock);
 }
