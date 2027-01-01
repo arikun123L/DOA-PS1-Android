@@ -2,6 +2,9 @@ package com.doa.ps1;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.text.InputType;
 import android.widget.EditText;
@@ -19,13 +22,45 @@ import java.util.Collections;
 /** Menyambungkan dua HP (WiFi yang sama atau ZeroTier). Sinkronisasi ada di native. */
 final class Netplay {
     private static final int PORT = 55355;
+    private static int delay = 6;
+    private static WifiManager.WifiLock wifiLock;
+
+    // Mencegah WiFi hemat daya, penyebab umum paket telat
+    private static void lockWifi(Activity a) {
+        releaseWifi();
+        WifiManager wm = (WifiManager) a.getApplicationContext()
+                .getSystemService(Context.WIFI_SERVICE);
+        int mode = Build.VERSION.SDK_INT >= 29
+                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+        wifiLock = wm.createWifiLock(mode, "doa-mabar");
+        wifiLock.acquire();
+    }
+
+    static void releaseWifi() {
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        wifiLock = null;
+    }
 
     static void show(Activity a, RetroBridge bridge) {
         new AlertDialog.Builder(a)
                 .setTitle("Mabar")
                 .setItems(new String[]{"Buat Room (jadi P1)", "Gabung (jadi P2)"}, (d, i) -> {
-                    if (i == 0) host(a, bridge);
+                    if (i == 0) chooseDelay(a, bridge);
                     else join(a, bridge);
+                })
+                .show();
+    }
+
+    private static void chooseDelay(Activity a, RetroBridge bridge) {
+        int[] values = {3, 6, 8, 12};
+        String[] labels = {"3 (responsif, WiFi harus bagus)", "6 (disarankan)",
+                "8 (lebih stabil)", "12 (online jauh)"};
+        new AlertDialog.Builder(a)
+                .setTitle("Delay input")
+                .setItems(labels, (d, i) -> {
+                    delay = values[i];
+                    host(a, bridge);
                 })
                 .show();
     }
@@ -90,7 +125,8 @@ final class Netplay {
         a.runOnUiThread(() -> {
             bridge.setCheats(new String[0]);
             bridge.setFastForward(false);
-            bridge.startNetplay(fd, host);
+            lockWifi(a);
+            bridge.startNetplay(fd, host, delay);
             toast(a, "Tersambung!");
         });
     }
