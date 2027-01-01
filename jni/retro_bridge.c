@@ -73,6 +73,7 @@ static pthread_t g_thread;
 static volatile bool g_running, g_paused, g_reset_req;
 static volatile int32_t g_buttons;
 static volatile int g_save_req;
+static volatile int g_frames;
 static int g_load_result; /* 0 menunggu, 1 sukses, -1 gagal */
 
 static ANativeWindow *g_window;
@@ -455,6 +456,7 @@ static void *emu_loop(void *arg) {
             if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
             if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
             fn_run();
+            g_frames++;
         }
         if (g_use_hw && g_hw.context_destroy) g_hw.context_destroy();
         fn_unload_game();
@@ -577,16 +579,34 @@ Java_com_doa_ps1_RetroBridge_reset(JNIEnv *env, jobject thiz) {
     g_reset_req = true;
 }
 
+static void set_slot_path(int slot) {
+    const char *name = strstr(g_core_path, "swanstation") ? "doa_swan" : "doa_quick";
+    if (slot <= 1)
+        snprintf(g_state_path, sizeof(g_state_path), "%s/%s.state", g_save_dir, name);
+    else
+        snprintf(g_state_path, sizeof(g_state_path), "%s/%s_%d.state", g_save_dir, name, slot);
+}
+
 JNIEXPORT void JNICALL
-Java_com_doa_ps1_RetroBridge_saveState(JNIEnv *env, jobject thiz) {
+Java_com_doa_ps1_RetroBridge_saveState(JNIEnv *env, jobject thiz, jint slot) {
     (void)env; (void)thiz;
+    set_slot_path(slot);
     g_save_req = 1;
 }
 
 JNIEXPORT void JNICALL
-Java_com_doa_ps1_RetroBridge_loadState(JNIEnv *env, jobject thiz) {
+Java_com_doa_ps1_RetroBridge_loadState(JNIEnv *env, jobject thiz, jint slot) {
     (void)env; (void)thiz;
+    set_slot_path(slot);
     g_save_req = 2;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_doa_ps1_RetroBridge_takeFrameCount(JNIEnv *env, jobject thiz) {
+    (void)env; (void)thiz;
+    int n = g_frames;
+    g_frames = 0;
+    return n;
 }
 
 JNIEXPORT void JNICALL
