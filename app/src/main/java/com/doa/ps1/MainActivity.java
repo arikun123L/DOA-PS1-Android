@@ -205,7 +205,8 @@ public class MainActivity extends Activity {
         topBar.setVisibility(View.VISIBLE);
     }
 
-// === AKHIR BAGIAN 1 ===    private LinearLayout buildTopBar() {
+// === AKHIR BAGIAN 1 ===
+    private LinearLayout buildTopBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.addView(makeSmallBtn("SAVE", v -> {
@@ -416,7 +417,8 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-// === AKHIR BAGIAN 2 ===    private String corePath(String name) {
+// === AKHIR BAGIAN 2 ===
+        private String corePath(String name) {
         return new File(getApplicationInfo().nativeLibraryDir,
                 "lib" + name + "_libretro_android.so").getAbsolutePath();
     }
@@ -567,7 +569,8 @@ public class MainActivity extends Activity {
         stopCore();
     }
 
-// === AKHIR BAGIAN 3 ===    static class GamepadView extends View {
+// === AKHIR BAGIAN 3 ===
+        static class GamepadView extends View {
         interface Listener { void onButtonsChanged(int mask); }
 
         private static final int BIT_B = 0, BIT_Y = 1, BIT_SELECT = 2, BIT_START = 3;
