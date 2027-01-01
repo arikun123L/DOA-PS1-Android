@@ -69,7 +69,7 @@ public class MainActivity extends Activity {
             @Override
             protected void onMeasure(int ws, int hs) {
                 int w = MeasureSpec.getSize(ws), h = MeasureSpec.getSize(hs);
-                float ratio = usingSwan ? GraphicsSettings.displayRatio(getContext()) : 4f / 3f;
+                float ratio = !"PCSX".equals(coreName) ? GraphicsSettings.displayRatio(getContext()) : 4f / 3f;
                 int tw = (int) (h * ratio), th = h;
                 if (tw > w) {
                     tw = w;
@@ -227,6 +227,7 @@ public class MainActivity extends Activity {
         if (current != null && Textures.onResult(this, request, data.getData(), new File(current))) return;
         if (request != REQ_FOLDER) return;
         Uri tree = data.getData();
+        Textures.rememberFolder(this, tree);
         stopCore();
         showGameUi(false);
         pickBtn.setEnabled(false);
@@ -272,6 +273,7 @@ public class MainActivity extends Activity {
         if (texture) {
             Textures.apply(this, bridge, new File(game));
             usingSwan = false;
+            coreName = "Beetle HW";
             surfaceView.requestLayout();
         }
         startThread = new Thread(() -> {
@@ -349,6 +351,13 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         bridge.setPaused(true);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        String game = prefs().getString(KEY_GAME, null);
+        if (game != null) Textures.autoSync(this, new File(game));
     }
 
     @Override
