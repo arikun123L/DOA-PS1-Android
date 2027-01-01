@@ -1,10 +1,15 @@
 package com.doa.ps1;
 
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.widget.Toast;
 import android.provider.DocumentsContract;
 import android.util.Log;
 
@@ -50,27 +55,72 @@ final class DoaLog {
         new Thread(() -> save(app)).start();
     }
 
-    private static synchronized void save(Context c) {
+    /** Simpan lalu beri tahu user hasilnya (dipakai menu). */
+    static void saveAndTell(Context context) {
+        Context app = context.getApplicationContext();
+        new Thread(() -> {
+            String where = save(app);
+            new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(app,
+                    where == null ? "Gagal menyimpan log" : "Log disimpan di " + where,
+                    Toast.LENGTH_LONG).show());
+        }).start();
+    }
+
+    /** Folder Download publik, tanpa izin tambahan (Android 10 ke atas). */
+    private static boolean toDownloads(Context c, byte[] report) {
+        if (Build.VERSION.SDK_INT < 29) return false;
+        try {
+            ContentResolver cr = c.getContentResolver();
+            String old = c.getSharedPreferences("doa_log", Context.MODE_PRIVATE)
+                    .getString("uri", null);
+            if (old != null) {
+                try (OutputStream out = cr.openOutputStream(Uri.parse(old), "wt")) {
+                    out.write(report);
+                    return true;
+                } catch (Exception ignored) {} // file sudah dihapus user, buat baru
+            }
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, NAME);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+            Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            try (OutputStream out = cr.openOutputStream(uri)) {
+                out.write(report);
+            }
+            c.getSharedPreferences("doa_log", Context.MODE_PRIVATE)
+                    .edit().putString("uri", uri.toString()).apply();
+            return true;
+        } catch (Exception e) {
+            Log.e("DOA-PS1", "Gagal menulis ke Download", e);
+            return false;
+        }
+    }
+
+    /** Mengembalikan lokasi log, atau null kalau gagal total. */
+    private static synchronized String save(Context c) {
+        String where = null;
         try {
             byte[] report = report(c).getBytes(StandardCharsets.UTF_8);
-            // Cadangan di Android/data, dipakai kalau folder game belum dipilih
             File backup = c.getExternalFilesDir(null);
             if (backup != null) {
                 try (OutputStream out = new FileOutputStream(new File(backup, NAME))) {
                     out.write(report);
+                    where = "Android/data/com.doa.ps1/files";
                 }
             }
+            if (toDownloads(c, report)) where = "folder Download";
             String saved = c.getSharedPreferences("doa_tex", Context.MODE_PRIVATE)
                     .getString("tree", null);
-            if (saved == null) return;
-            Uri tree = Uri.parse(saved);
-            ContentResolver cr = c.getContentResolver();
-            try (OutputStream out = cr.openOutputStream(logFile(cr, tree), "wt")) {
-                out.write(report);
+            if (saved != null) {
+                Uri tree = Uri.parse(saved);
+                ContentResolver cr = c.getContentResolver();
+                try (OutputStream out = cr.openOutputStream(logFile(cr, tree), "wt")) {
+                    out.write(report);
+                }
             }
         } catch (Exception e) {
             Log.e("DOA-PS1", "Gagal menulis log", e);
         }
+        return where;
     }
 
     private static Uri logFile(ContentResolver cr, Uri tree) throws Exception {

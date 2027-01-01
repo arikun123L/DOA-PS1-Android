@@ -22,7 +22,7 @@ import java.util.Collections;
 /** Menyambungkan dua HP (WiFi yang sama atau ZeroTier). Sinkronisasi ada di native. */
 final class Netplay {
     private static final int PORT = 55355;
-    private static int delay = 6;
+    private static int delay = 0;
     private static WifiManager.WifiLock wifiLock;
 
     // Mencegah WiFi hemat daya, penyebab umum paket telat
@@ -53,9 +53,9 @@ final class Netplay {
     }
 
     private static void chooseDelay(Activity a, RetroBridge bridge) {
-        int[] values = {3, 6, 8, 12};
-        String[] labels = {"3 (responsif, WiFi harus bagus)", "6 (disarankan)",
-                "8 (lebih stabil)", "12 (online jauh)"};
+        int[] values = {0, 3, 6, 12, 20};
+        String[] labels = {"Otomatis sesuai ping (disarankan)", "3 (WiFi bagus)",
+                "6 (WiFi biasa)", "12 (online)", "20 (ping tinggi)"};
         new AlertDialog.Builder(a)
                 .setTitle("Delay input")
                 .setItems(labels, (d, i) -> {
@@ -127,7 +127,7 @@ final class Netplay {
             bridge.setFastForward(false);
             lockWifi(a);
             bridge.startNetplay(fd, host, delay);
-            toast(a, "Tersambung!");
+            toast(a, "Tersambung, menyinkronkan... tunggu sebentar");
         });
     }
 

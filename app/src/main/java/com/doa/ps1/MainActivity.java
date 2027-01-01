@@ -46,6 +46,7 @@ public class MainActivity extends Activity {
         public void run() {
             int frames = bridge.takeFrameCount();
             fpsText.setText("FPS " + frames + " | " + coreName);
+            if (!bridge.netActive()) Netplay.releaseWifi();
             if (bridge.netStatus() < 0) {
                 toast("Mabar terputus");
                 Cheats.apply(MainActivity.this, bridge);
@@ -57,6 +58,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        DoaLog.install(this);
+        DoaLog.saveAsync(this); // ikut menyimpan jejak crash sebelumnya
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams wlp = getWindow().getAttributes();
@@ -197,7 +200,7 @@ public class MainActivity extends Activity {
 
     private void showMenu() {
         String[] items = {"Lanjut Main", "Setting Grafis", "Setting Aplikasi", "Reset Game",
-                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Mabar", "Keluar"};
+                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Mabar", "Simpan Log", "Keluar"};
         new AlertDialog.Builder(this)
                 .setTitle("Pause")
                 .setItems(items, (d, i) -> {
@@ -225,6 +228,8 @@ public class MainActivity extends Activity {
                             Netplay.show(this, bridge);
                         }
                     } else if (i == 9) {
+                        DoaLog.saveAndTell(this);
+                    } else if (i == 10) {
                         finish();
                     }
                 })
@@ -378,6 +383,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        DoaLog.saveAsync(this);
         String game = prefs().getString(KEY_GAME, null);
         if (game != null) Textures.autoSync(this, new File(game));
     }
