@@ -39,12 +39,13 @@ public class MainActivity extends Activity {
     private String pendingGame;
     private boolean gameStarted, surfaceReady;
     private volatile boolean usingSwan = true;
+    private volatile String coreName = "SwanStation";
 
     private final Runnable fpsTick = new Runnable() {
         @Override
         public void run() {
             int frames = bridge.takeFrameCount();
-            fpsText.setText("FPS " + frames + (usingSwan ? " | SwanStation" : " | PCSX"));
+            fpsText.setText("FPS " + frames + " | " + coreName);
             handler.postDelayed(this, 1000);
         }
     };
@@ -182,7 +183,7 @@ public class MainActivity extends Activity {
 
     private void showMenu() {
         String[] items = {"Lanjut Main", "Setting Grafis", "Setting Aplikasi", "Reset Game",
-                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Keluar"};
+                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Keluar"};
         new AlertDialog.Builder(this)
                 .setTitle("Pause")
                 .setItems(items, (d, i) -> {
@@ -200,6 +201,8 @@ public class MainActivity extends Activity {
                     } else if (i == 6) {
                         Cheats.show(this, bridge);
                     } else if (i == 7) {
+                        Textures.show(this);
+                    } else if (i == 8) {
                         finish();
                     }
                 })
@@ -219,7 +222,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != REQ_FOLDER || result != RESULT_OK || data == null) return;
+        if (result != RESULT_OK || data == null) return;
+        String game = prefs().getString(KEY_GAME, null);
+        if (game != null && Textures.onResult(this, request, data.getData(), new File(game))) return;
+        if (request != REQ_FOLDER) return;
         Uri tree = data.getData();
         stopCore();
         showGameUi(false);
@@ -262,11 +268,30 @@ public class MainActivity extends Activity {
         GraphicsSettings.applyAll(this, bridge::setOption);
         AppSettings.applyAll(this, bridge, pad);
         Cheats.apply(this, bridge);
+        boolean texture = Textures.enabled(this);
+        if (texture) {
+            Textures.apply(this, bridge, new File(game));
+            usingSwan = false;
+            surfaceView.requestLayout();
+        }
         startThread = new Thread(() -> {
-            boolean ok = bridge.start(corePath("swanstation"), game,
-                    sys.getAbsolutePath(), saves.getAbsolutePath());
+            boolean ok = false;
+            if (texture) {
+                coreName = "Beetle HW";
+                ok = bridge.start(corePath("mednafen_psx_hw"), game,
+                        sys.getAbsolutePath(), saves.getAbsolutePath());
+                if (!ok) runOnUiThread(() -> toast("Mode tekstur (Vulkan) gagal"));
+            }
+            if (!ok) {
+                usingSwan = true;
+                coreName = "SwanStation";
+                ok = bridge.start(corePath("swanstation"), game,
+                        sys.getAbsolutePath(), saves.getAbsolutePath());
+                runOnUiThread(() -> surfaceView.requestLayout());
+            }
             if (!ok) {
                 usingSwan = false;
+                coreName = "PCSX";
                 ok = bridge.start(corePath("pcsx_rearmed"), game,
                         sys.getAbsolutePath(), saves.getAbsolutePath());
                 if (ok) runOnUiThread(() -> {
