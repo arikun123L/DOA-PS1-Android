@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <zlib.h>
 #include <jni.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -86,8 +87,8 @@ static pthread_mutex_t g_cheat_lock = PTHREAD_MUTEX_INITIALIZER;
 static void (*fn_set_port)(unsigned, unsigned);
 
 /* Netplay lockstep: yang dikirim hanya tombol, host = P1, tamu = P2 */
-#define NET_MAX_DELAY 12 /* jeda input dalam frame */
-#define NET_MAGIC 0x444F4132u
+#define NET_MAX_DELAY 20 /* jeda input dalam frame */
+#define NET_MAGIC 0x444F4133u
 static int g_net_delay = 6;
 static unsigned g_net_stalls;
 static long g_net_worst;
@@ -97,6 +98,15 @@ static volatile int g_net_status; /* 0 mati, 1 menyambung, 2 aktif, -1 putus */
 static int32_t g_net_input[2], g_net_queue[NET_MAX_DELAY];
 static unsigned g_net_frame;
 static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *(*fn_mem_data)(unsigned);
+static size_t (*fn_mem_size)(unsigned);
+
+/* Memory card (SAVE_RAM libretro): frontend yang wajib menyimpannya ke file */
+#define MEM_SAVE_RAM 0
+static uint8_t *g_sram_copy; /* isi terakhir yang sudah tersimpan */
+static size_t g_sram_size;
+static bool g_sram_locked;   /* tamu mabar memakai card host, jangan ditimpa */
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -453,6 +463,52 @@ static void apply_cheats(void) {
     pthread_mutex_unlock(&g_cheat_lock);
 }
 
+/* ---------- Memory card ---------- */
+static void sram_path(char *out, size_t n) {
+    snprintf(out, n, "%s/%s", g_save_dir, g_vk ? "memcard_beetle.srm" : "memcard.srm");
+}
+
+static void sram_load(void) {
+    g_sram_locked = false;
+    g_sram_size = fn_mem_size(MEM_SAVE_RAM);
+    uint8_t *ram = fn_mem_data(MEM_SAVE_RAM);
+    if (!ram || !g_sram_size) {
+        g_sram_size = 0;
+        LOGI("memcard: core tidak memberi SAVE_RAM");
+        return;
+    }
+    char path[1100];
+    sram_path(path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        uint8_t *buf = malloc(g_sram_size);
+        if (buf && fread(buf, 1, g_sram_size, f) == g_sram_size) memcpy(ram, buf, g_sram_size);
+        free(buf);
+        fclose(f);
+        LOGI("memcard: dimuat dari %s", path);
+    }
+    g_sram_copy = malloc(g_sram_size);
+    if (g_sram_copy) memcpy(g_sram_copy, ram, g_sram_size);
+}
+
+/* Tulis hanya kalau berubah; lewat file sementara supaya tidak rusak */
+static void sram_flush(void) {
+    if (!g_sram_size || !g_sram_copy || g_sram_locked) return;
+    uint8_t *ram = fn_mem_data(MEM_SAVE_RAM);
+    if (!ram || memcmp(ram, g_sram_copy, g_sram_size) == 0) return;
+    char path[1100], tmp[1110];
+    sram_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    bool ok = fwrite(ram, 1, g_sram_size, f) == g_sram_size;
+    ok = fclose(f) == 0 && ok;
+    if (ok && rename(tmp, path) == 0) {
+        memcpy(g_sram_copy, ram, g_sram_size);
+        LOGI("memcard: tersimpan");
+    }
+}
+
 /* ---------- Netplay ---------- */
 static bool net_io(void *buf, size_t len, bool sending) {
     char *p = buf;
@@ -474,29 +530,70 @@ static void net_end(int status) {
     pthread_mutex_unlock(&g_net_lock);
 }
 
-/* Host mengirim save state supaya kedua HP mulai dari titik yang sama */
-static bool net_handshake(void) {
-    uint32_t head[3] = { NET_MAGIC, (uint32_t)fn_serialize_size(), (uint32_t)g_net_delay };
-    uint8_t ack = 1;
-    if (g_net_host) {
-        void *buf = malloc(head[1]);
-        bool ok = buf && fn_serialize(buf, head[1])
-                && net_io(head, sizeof(head), true) && net_io(buf, head[1], true)
-                && net_io(&ack, 1, false) && ack == 1;
-        /* Host ikut memuat state yang sama agar kondisi internalnya identik */
-        ok = ok && fn_unserialize(buf, head[1]);
-        free(buf);
-        return ok;
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+/* Host mengirim save state (dikompres) supaya kedua HP mulai dari titik yang sama */
+static bool net_sync_state(void) {
+    uint32_t size = (uint32_t)fn_serialize_size();
+    uint32_t head[3] = { NET_MAGIC, size, 0 };
+    uint8_t *raw = malloc(size);
+    uLongf packed_len = compressBound(size);
+    uint8_t *packed = malloc(packed_len);
+    uint8_t ack = 0;
+    bool ok = raw && packed;
+    long start = now_ms();
+    if (ok && g_net_host) {
+        ok = fn_serialize(raw, size) && compress2(packed, &packed_len, raw, size, 1) == Z_OK;
+        head[2] = (uint32_t)packed_len;
+        LOGI("net: kirim state %u byte (asli %u)", head[2], size);
+        ok = ok && net_io(head, sizeof(head), true) && net_io(packed, head[2], true)
+                && net_io(&ack, 1, false) && ack == 1
+                /* Host ikut memuat state yang sama agar kondisinya identik */
+                && fn_unserialize(raw, size);
+    } else if (ok) {
+        uint32_t got[3];
+        ok = net_io(got, sizeof(got), false) && got[0] == NET_MAGIC && got[1] == size
+                && got[2] <= packed_len && net_io(packed, got[2], false);
+        uLongf raw_len = size;
+        ok = ok && uncompress(raw, &raw_len, packed, got[2]) == Z_OK && raw_len == size
+                && fn_unserialize(raw, size);
+        ack = ok ? 1 : 0;
+        ok = net_io(&ack, 1, true) && ok;
     }
-    uint32_t got[3];
-    if (!net_io(got, sizeof(got), false) || got[0] != NET_MAGIC || got[1] != head[1]
-            || got[2] < 1 || got[2] > NET_MAX_DELAY) return false;
-    g_net_delay = (int)got[2]; /* ikut setelan host */
-    void *buf = malloc(got[1]);
-    bool ok = buf && net_io(buf, got[1], false) && fn_unserialize(buf, got[1]);
-    free(buf);
-    ack = ok ? 1 : 0;
-    return net_io(&ack, 1, true) && ok;
+    LOGI("net: sinkron %s dalam %ld ms", ok ? "sukses" : "GAGAL", now_ms() - start);
+    free(raw);
+    free(packed);
+    return ok;
+}
+
+/* Ukur ping; kalau host memilih otomatis (0), delay dihitung dari ping */
+static bool net_handshake(void) {
+    if (!net_sync_state()) return false;
+    uint8_t byte = 0;
+    int32_t delay = g_net_delay;
+    if (g_net_host) {
+        long best = 100000;
+        for (int i = 0; i < 5; i++) {
+            long t = now_ms();
+            if (!net_io(&byte, 1, true) || !net_io(&byte, 1, false)) return false;
+            if (now_ms() - t < best) best = now_ms() - t;
+        }
+        if (delay == 0) delay = (int32_t)(best / 2 / 16) + 3;
+        if (delay > NET_MAX_DELAY) delay = NET_MAX_DELAY;
+        LOGI("net: ping %ld ms, delay %d frame", best, (int)delay);
+        if (!net_io(&delay, sizeof(delay), true)) return false;
+    } else {
+        for (int i = 0; i < 5; i++) {
+            if (!net_io(&byte, 1, false) || !net_io(&byte, 1, true)) return false;
+        }
+        if (!net_io(&delay, sizeof(delay), false) || delay < 1 || delay > NET_MAX_DELAY) return false;
+    }
+    g_net_delay = delay;
+    return true;
 }
 
 static bool net_exchange(void) {
@@ -528,6 +625,10 @@ static bool net_exchange(void) {
 
 static void net_step(void) {
     if (g_net_status == 1) {
+        if (!g_net_host) {
+            sram_flush();
+            g_sram_locked = true;
+        }
         if (!net_handshake()) { net_end(-1); return; }
         memset(g_net_queue, 0, sizeof(g_net_queue));
         g_net_frame = 0;
@@ -565,6 +666,8 @@ static bool load_core(void) {
     LOAD_SYM(fn_cheat_reset, "retro_cheat_reset");
     LOAD_SYM(fn_cheat_set, "retro_cheat_set");
     LOAD_SYM(fn_set_port, "retro_set_controller_port_device");
+    LOAD_SYM(fn_mem_data, "retro_get_memory_data");
+    LOAD_SYM(fn_mem_size, "retro_get_memory_size");
     fn_set_env(cb_env);
     fn_set_video(cb_video);
     fn_set_audio(cb_audio);
@@ -618,10 +721,11 @@ static void *emu_loop(void *arg) {
             resize_fbo(av.geometry.max_width, av.geometry.max_height);
             if (g_hw.context_reset) g_hw.context_reset();
         }
+        sram_load();
         set_load_result(1);
         while (g_running) {
             update_surface();
-            if (g_paused) { usleep(16000); continue; }
+            if (g_paused) { sram_flush(); usleep(16000); continue; }
             if (g_reset_req) { g_reset_req = false; fn_reset(); }
             if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
             if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
@@ -629,7 +733,13 @@ static void *emu_loop(void *arg) {
             net_step();
             fn_run();
             g_frames++;
+            static unsigned ticks;
+            if (++ticks % 120 == 0) sram_flush();
         }
+        sram_flush();
+        free(g_sram_copy);
+        g_sram_copy = NULL;
+        g_sram_size = 0;
         net_end(0);
         if (g_vk) vk_context_destroy();
         else if (g_use_hw && g_hw.context_destroy) g_hw.context_destroy();
@@ -766,7 +876,7 @@ Java_com_doa_ps1_RetroBridge_startNetplay(JNIEnv *env, jobject thiz, jint fd, jb
     pthread_mutex_lock(&g_net_lock);
     g_net_fd = fd;
     g_net_host = host;
-    g_net_delay = delay < 1 ? 1 : delay > NET_MAX_DELAY ? NET_MAX_DELAY : delay;
+    g_net_delay = delay < 0 ? 0 : delay > NET_MAX_DELAY ? NET_MAX_DELAY : delay;
     g_net_status = 1;
     pthread_mutex_unlock(&g_net_lock);
 }
