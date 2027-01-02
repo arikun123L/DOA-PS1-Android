@@ -55,10 +55,31 @@ final class DiscList {
                 StringBuilder out = new StringBuilder("Disc: " + disc.getName()
                         + "\nUkuran | LBA | 16 byte pertama | Nama\n\n");
                 walk(in, mode, int32(pvd, 158), int32(pvd, 166), "", out, 0);
+                dumpHeader(in, mode, out);
                 return out.toString();
             }
         }
         throw new IOException("format disc tidak dikenali");
+    }
+
+    /** 4 KB awal PS_DOA.BIN dalam hex, untuk mencari tabel isinya. */
+    private static void dumpHeader(RandomAccessFile in, int[] mode, StringBuilder out)
+            throws IOException {
+        int start = -1;
+        for (String line : out.toString().split("\n")) {
+            if (line.endsWith("| PS_DOA.BIN;1")) {
+                start = Integer.parseInt(line.split(" \\| ")[1]);
+            }
+        }
+        if (start < 0) return;
+        out.append("\nHEADER PS_DOA.BIN\n");
+        for (int s = 0; s < 2; s++) {
+            byte[] d = sector(in, mode, start + s);
+            for (int i = 0; i < d.length; i++) {
+                out.append(String.format(Locale.ROOT, "%02X", d[i] & 255));
+                if (i % 32 == 31) out.append('\n');
+            }
+        }
     }
 
     private static byte[] sector(RandomAccessFile in, int[] mode, long lba) throws IOException {
