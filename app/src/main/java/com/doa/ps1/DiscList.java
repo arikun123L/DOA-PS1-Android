@@ -28,14 +28,15 @@ final class DiscList {
 
     static void run(Activity a) {
         String[] items = {"Buat daftar file", "Tukar paket (percobaan mod)",
-                "Kembalikan paket asli", "Buat peta gambar"};
+                "Kembalikan paket asli", "Buat peta gambar", "Ekspor paket mentah"};
         new AlertDialog.Builder(a)
                 .setTitle("Alat Mod")
                 .setItems(items, (d, i) -> {
                     if (i == 0) list(a);
                     else if (i == 1) askSwap(a);
                     else if (i == 2) mod(a, -1, -1);
-                    else gallery(a);
+                    else if (i == 3) gallery(a);
+                    else askExport(a);
                 })
                 .show();
     }
@@ -84,6 +85,79 @@ final class DiscList {
             String msg = result;
             a.runOnUiThread(() -> Toast.makeText(a, msg, Toast.LENGTH_LONG).show());
         }).start();
+    }
+
+    private static void askExport(Activity a) {
+        EditText input = new EditText(a);
+        input.setHint("Nomor paket, mis. 54,55,56");
+        new AlertDialog.Builder(a)
+                .setTitle("Ekspor paket")
+                .setView(input)
+                .setNegativeButton("Batal", null)
+                .setPositiveButton("Ekspor", (d, w) -> export(a, input.getText().toString()))
+                .show();
+    }
+
+    /** Menyalin isi paket apa adanya ke paket_NNN.bin di folder game. */
+    private static void export(Activity a, String numbers) {
+        Toast.makeText(a, "Mengekspor...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String result;
+            try {
+                File game = new File(a.getFilesDir(), "game");
+                String listing = read(game);
+                File disc = new File(game, listing.substring(6, listing.indexOf('\n')));
+                int start = -1;
+                for (String line : listing.split("\n")) {
+                    if (line.endsWith("| PS_DOA.BIN;1")) {
+                        start = Integer.parseInt(line.split(" \\| ")[1]);
+                    }
+                }
+                int count = 0;
+                try (RandomAccessFile in = new RandomAccessFile(disc, "r")) {
+                    int[] mode = detect(in);
+                    for (String part : numbers.split(",")) {
+                        int n = Integer.parseInt(part.trim());
+                        // Baris tabel paket: No | Ukuran | Sektor | TIM | hex
+                        for (String line : listing.substring(listing.indexOf("ISI PS_DOA.BIN"))
+                                .split("\n")) {
+                            String[] f = line.split(" \\| ");
+                            if (f.length != 5 || !f[0].equals(String.valueOf(n))) continue;
+                            int size = Integer.parseInt(f[1]), at = Integer.parseInt(f[2]);
+                            byte[] data = new byte[(size + 2047) / 2048 * 2048];
+                            for (int s = 0; s < data.length / 2048; s++) {
+                                System.arraycopy(sector(in, mode, start + at + s), 0,
+                                        data, s * 2048, 2048);
+                            }
+                            saveBytes(a, String.format(Locale.ROOT, "paket_%03d.bin", n),
+                                    data, size);
+                            count++;
+                        }
+                    }
+                }
+                result = count + " paket tersimpan di folder game";
+            } catch (Exception e) {
+                result = "Gagal: " + e.getMessage();
+            }
+            String msg = result;
+            a.runOnUiThread(() -> Toast.makeText(a, msg, Toast.LENGTH_LONG).show());
+        }).start();
+    }
+
+    private static void saveBytes(Context c, String name, byte[] data, int size) throws Exception {
+        String saved = c.getSharedPreferences("doa_tex", Context.MODE_PRIVATE)
+                .getString("tree", null);
+        if (saved == null) throw new IOException("pilih ulang folder game dulu");
+        Uri tree = Uri.parse(saved);
+        ContentResolver cr = c.getContentResolver();
+        Uri target = DocumentsContract.createDocument(cr,
+                DocumentsContract.buildDocumentUriUsingTree(tree,
+                        DocumentsContract.getTreeDocumentId(tree)),
+                "application/octet-stream", name);
+        if (target == null) throw new IOException("tidak bisa membuat " + name);
+        try (OutputStream out = cr.openOutputStream(target, "wt")) {
+            out.write(data, 0, size);
+        }
     }
 
     private static int[] detect(RandomAccessFile in) throws IOException {
