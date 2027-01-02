@@ -52,7 +52,11 @@ final class Textures {
         boolean dump = prefs(c).getBoolean("dump", false);
         boolean replace = prefs(c).getBoolean("replace", true);
         bridge.setOption("beetle_psx_hw_renderer", "hardware_vk");
-        bridge.setOption("beetle_psx_hw_internal_resolution", "2x");
+        // Ikut setting Resolusi Internal (Beetle tidak punya 3x dan 5x)
+        String scale = c.getSharedPreferences("doa_gfx", Context.MODE_PRIVATE)
+                .getString("swanstation_GPU_ResolutionScale", "2");
+        bridge.setOption("beetle_psx_hw_internal_resolution",
+                "1".equals(scale) ? "1x(native)" : "2".equals(scale) ? "2x" : "4x");
         // Tinggi gambar ditentukan eksplisit (NTSC dan PAL)
         bridge.setOption("beetle_psx_hw_initial_scanline", "0");
         bridge.setOption("beetle_psx_hw_last_scanline", "239");
