@@ -18,7 +18,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /** Menulis daftar file di dalam disc ke disc_files.txt di folder game. */
 final class DiscList {
@@ -26,15 +28,71 @@ final class DiscList {
 
     static void run(Activity a) {
         String[] items = {"Buat daftar file", "Tukar paket (percobaan mod)",
-                "Kembalikan paket asli"};
+                "Kembalikan paket asli", "Buat peta gambar"};
         new AlertDialog.Builder(a)
                 .setTitle("Alat Mod")
                 .setItems(items, (d, i) -> {
                     if (i == 0) list(a);
                     else if (i == 1) askSwap(a);
-                    else mod(a, -1, -1);
+                    else if (i == 2) mod(a, -1, -1);
+                    else gallery(a);
                 })
                 .show();
+    }
+
+    private static void gallery(Activity a) {
+        Toast.makeText(a, "Menggambar paket, tunggu...", Toast.LENGTH_LONG).show();
+        new Thread(() -> {
+            String result;
+            try {
+                File game = new File(a.getFilesDir(), "game");
+                String listing = read(game);
+                File disc = new File(game, listing.substring(6, listing.indexOf('\n')));
+                Map<Integer, int[]> packs = new HashMap<>(); // nomor -> {ukuran, sektor}
+                for (String line : listing.substring(listing.indexOf("ISI PS_DOA.BIN"))
+                        .split("\n")) {
+                    String[] f = line.split(" \\| ");
+                    if (f.length == 5 && f[0].matches("\\d+")) {
+                        packs.put(Integer.parseInt(f[0]),
+                                new int[]{Integer.parseInt(f[1]), Integer.parseInt(f[2])});
+                    }
+                }
+                int start = -1;
+                for (String line : listing.split("\n")) {
+                    if (line.endsWith("| PS_DOA.BIN;1")) {
+                        start = Integer.parseInt(line.split(" \\| ")[1]);
+                    }
+                }
+                int base = start;
+                try (RandomAccessFile in = new RandomAccessFile(disc, "r")) {
+                    int[] mode = detect(in);
+                    Gallery.make(a, n -> {
+                        int[] pack = packs.get(n);
+                        if (pack == null) return null;
+                        byte[] data = new byte[(pack[0] + 2047) / 2048 * 2048];
+                        for (int s = 0; s < data.length / 2048; s++) {
+                            System.arraycopy(sector(in, mode, base + pack[1] + s), 0,
+                                    data, s * 2048, 2048);
+                        }
+                        return data;
+                    });
+                }
+                result = "Peta selesai, cek folder game";
+            } catch (Exception | OutOfMemoryError e) {
+                result = "Gagal: " + e.getMessage();
+            }
+            String msg = result;
+            a.runOnUiThread(() -> Toast.makeText(a, msg, Toast.LENGTH_LONG).show());
+        }).start();
+    }
+
+    private static int[] detect(RandomAccessFile in) throws IOException {
+        for (int[] m : new int[][]{{2352, 24}, {2048, 0}, {2352, 16}}) {
+            if ("CD001".equals(new String(sector(in, m, 16), 1, 5, StandardCharsets.US_ASCII))) {
+                return m;
+            }
+        }
+        throw new IOException("format disc tidak dikenali");
     }
 
     private static void askSwap(Activity a) {
