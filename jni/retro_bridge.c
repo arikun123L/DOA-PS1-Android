@@ -362,7 +362,16 @@ static bool cb_env(unsigned cmd, void *data) {
             g_pix_fmt = fmt;
             return true;
         }
-        case 11: case 16: case 18: return true;
+        case 11: case 18: return true;
+        case 16: {                                                  /* SET_VARIABLES */
+            /* Catat nama opsi widescreen yang benar-benar dipakai core */
+            const struct variable_t *v = (const struct variable_t *)data;
+            for (; v && v->key; v++) {
+                if (strstr(v->key, "widescreen") || strstr(v->key, "aspect"))
+                    LOGE("opsi: %s = %s", v->key, v->value ? v->value : "");
+            }
+            return true;
+        }
         case 14: {                                                  /* SET_HW_RENDER */
             struct hw_render_t *hw = (struct hw_render_t *)data;
             if (hw->context_type != HW_CONTEXT_GLES3 &&
