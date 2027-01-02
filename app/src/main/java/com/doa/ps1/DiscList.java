@@ -1,14 +1,19 @@
 package com.doa.ps1;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
@@ -20,6 +25,107 @@ final class DiscList {
     private static final String NAME = "disc_files.txt";
 
     static void run(Activity a) {
+        String[] items = {"Buat daftar file", "Tukar paket (percobaan mod)",
+                "Kembalikan paket asli"};
+        new AlertDialog.Builder(a)
+                .setTitle("Alat Mod")
+                .setItems(items, (d, i) -> {
+                    if (i == 0) list(a);
+                    else if (i == 1) askSwap(a);
+                    else mod(a, -1, -1);
+                })
+                .show();
+    }
+
+    private static void askSwap(Activity a) {
+        EditText from = new EditText(a);
+        from.setInputType(InputType.TYPE_CLASS_NUMBER);
+        from.setHint("Paket yang diganti, mis. 54");
+        EditText to = new EditText(a);
+        to.setInputType(InputType.TYPE_CLASS_NUMBER);
+        to.setHint("Diisi dengan paket, mis. 100");
+        LinearLayout box = new LinearLayout(a);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(from);
+        box.addView(to);
+        new AlertDialog.Builder(a)
+                .setTitle("Tukar paket")
+                .setView(box)
+                .setNegativeButton("Batal", null)
+                .setPositiveButton("Terapkan", (d, w) -> {
+                    try {
+                        mod(a, Integer.parseInt(from.getText().toString()),
+                                Integer.parseInt(to.getText().toString()));
+                    } catch (NumberFormatException e) {
+                        Toast.makeText(a, "Isi dua nomor", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
+    }
+
+    /** Mengubah tabel PS_DOA.BIN pada salinan disc di aplikasi. from < 0 = pulihkan. */
+    private static void mod(Activity a, int from, int to) {
+        new Thread(() -> {
+            String result;
+            try {
+                patch(a.getFilesDir(), from, to);
+                result = "Berhasil. Tutup aplikasi lalu buka lagi";
+            } catch (Exception e) {
+                result = "Gagal: " + e.getMessage();
+            }
+            String msg = result;
+            a.runOnUiThread(() -> Toast.makeText(a, msg, Toast.LENGTH_LONG).show());
+        }).start();
+    }
+
+    private static void patch(File files, int from, int to) throws Exception {
+        if (from >= 512 || to >= 512) throw new IOException("nomor paket 0-511");
+        File game = new File(files, "game");
+        String listing = read(game);
+        File disc = new File(game, listing.substring(6, listing.indexOf('\n')));
+        int start = -1;
+        for (String line : listing.split("\n")) {
+            if (line.endsWith("| PS_DOA.BIN;1")) start = Integer.parseInt(line.split(" \\| ")[1]);
+        }
+        if (start < 0) throw new IOException("PS_DOA.BIN tidak ada");
+        File backup = new File(files, "table.bak");
+        try (RandomAccessFile io = new RandomAccessFile(disc, "rw")) {
+            int[] mode = null;
+            for (int[] m : new int[][]{{2352, 24}, {2048, 0}, {2352, 16}}) {
+                if ("CD001".equals(new String(sector(io, m, 16), 1, 5,
+                        StandardCharsets.US_ASCII))) {
+                    mode = m;
+                    break;
+                }
+            }
+            if (mode == null) throw new IOException("format disc tidak dikenali");
+            byte[] table = new byte[4096];
+            System.arraycopy(sector(io, mode, start), 0, table, 0, 2048);
+            System.arraycopy(sector(io, mode, start + 1), 0, table, 2048, 2048);
+            if (from < 0) {
+                if (!backup.exists()) throw new IOException("belum ada yang diubah");
+                try (RandomAccessFile in = new RandomAccessFile(backup, "r")) {
+                    in.readFully(table);
+                }
+            } else {
+                if (int32(table, from * 8) <= 0 || int32(table, to * 8) <= 0) {
+                    throw new IOException("paket kosong");
+                }
+                if (!backup.exists()) {
+                    try (FileOutputStream out = new FileOutputStream(backup)) {
+                        out.write(table);
+                    }
+                }
+                System.arraycopy(table, to * 8, table, from * 8, 8);
+            }
+            for (int s = 0; s < 2; s++) {
+                io.seek((long) (start + s) * mode[0] + mode[1]);
+                io.write(table, s * 2048, 2048);
+            }
+        }
+    }
+
+    private static void list(Activity a) {
         Toast.makeText(a, "Membaca disc...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String result;
