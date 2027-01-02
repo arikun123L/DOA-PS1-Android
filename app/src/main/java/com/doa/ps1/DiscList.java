@@ -55,15 +55,15 @@ final class DiscList {
                 StringBuilder out = new StringBuilder("Disc: " + disc.getName()
                         + "\nUkuran | LBA | 16 byte pertama | Nama\n\n");
                 walk(in, mode, int32(pvd, 158), int32(pvd, 166), "", out, 0);
-                dumpHeader(in, mode, out);
+                dumpEntries(in, mode, out);
                 return out.toString();
             }
         }
         throw new IOException("format disc tidak dikenali");
     }
 
-    /** 4 KB awal PS_DOA.BIN dalam hex, untuk mencari tabel isinya. */
-    private static void dumpHeader(RandomAccessFile in, int[] mode, StringBuilder out)
+    /** Isi PS_DOA.BIN. Tabel: 8 byte per entri (ukuran, menit/detik/frame BCD). */
+    private static void dumpEntries(RandomAccessFile in, int[] mode, StringBuilder out)
             throws IOException {
         int start = -1;
         for (String line : out.toString().split("\n")) {
@@ -72,14 +72,35 @@ final class DiscList {
             }
         }
         if (start < 0) return;
-        out.append("\nHEADER PS_DOA.BIN\n");
-        for (int s = 0; s < 2; s++) {
-            byte[] d = sector(in, mode, start + s);
-            for (int i = 0; i < d.length; i++) {
-                out.append(String.format(Locale.ROOT, "%02X", d[i] & 255));
-                if (i % 32 == 31) out.append('\n');
+        byte[] table = new byte[4096];
+        System.arraycopy(sector(in, mode, start), 0, table, 0, 2048);
+        System.arraycopy(sector(in, mode, start + 1), 0, table, 2048, 2048);
+        out.append("\nISI PS_DOA.BIN\nNo | Ukuran | Sektor | Jumlah TIM | 48 byte pertama\n");
+        for (int i = 0; i < 512; i++) {
+            int size = int32(table, i * 8);
+            if (size <= 0 || size > 8000000) continue;
+            int at = (bcd(table[i * 8 + 4]) * 60 + bcd(table[i * 8 + 5])) * 75
+                    + bcd(table[i * 8 + 6]);
+            byte[] data = new byte[(size + 2047) / 2048 * 2048];
+            for (int s = 0; s < data.length / 2048; s++) {
+                System.arraycopy(sector(in, mode, start + at + s), 0, data, s * 2048, 2048);
             }
+            int tims = 0; // TIM = format gambar PS1
+            for (int p = 0; p + 8 <= size; p += 4) {
+                int flag = int32(data, p + 4);
+                if (int32(data, p) == 0x10 && (flag == 2 || flag == 8 || flag == 9)) tims++;
+            }
+            out.append(i).append(" | ").append(size).append(" | ").append(at)
+                    .append(" | ").append(tims).append(" | ");
+            for (int p = 0; p < 48; p++) {
+                out.append(String.format(Locale.ROOT, "%02X", data[p] & 255));
+            }
+            out.append('\n');
         }
+    }
+
+    private static int bcd(byte b) {
+        return ((b & 255) >> 4) * 10 + (b & 15);
     }
 
     private static byte[] sector(RandomAccessFile in, int[] mode, long lba) throws IOException {
