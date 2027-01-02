@@ -116,6 +116,8 @@ static volatile int32_t g_buttons;
 static volatile int g_save_req;
 static volatile int g_frames;
 static int g_load_result; /* 0 menunggu, 1 sukses, -1 gagal */
+static char g_ram_path[1024];
+static volatile bool g_ram_req;
 
 static ANativeWindow *g_window;
 static unsigned g_surface_gen, g_applied_gen;
@@ -650,6 +652,19 @@ static void net_step(void) {
 }
 
 /* ---------- Thread emulasi ---------- */
+/* Salin RAM PS1 (2 MB) ke file. Ditulis ke .tmp dulu supaya Java tidak membaca setengah jadi. */
+static void do_dump_ram(void) {
+    const void *ram = fn_mem_data(2); /* RETRO_MEMORY_SYSTEM_RAM */
+    size_t size = fn_mem_size(2);
+    if (!ram || !size) { LOGE("RAM tidak tersedia"); return; }
+    char tmp[1040];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_ram_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    bool ok = fwrite(ram, 1, size, f) == size;
+    if (fclose(f) == 0 && ok) rename(tmp, g_ram_path);
+}
+
 #define LOAD_SYM(dst, name) do { *(void **)(&dst) = dlsym(g_core, name); \
     if (!(dst)) { LOGE("Missing %s", name); return false; } } while (0)
 
@@ -738,6 +753,7 @@ static void *emu_loop(void *arg) {
             if (g_reset_req) { g_reset_req = false; fn_reset(); }
             if (g_save_req == 1) { g_save_req = 0; do_save_state(); }
             if (g_save_req == 2) { g_save_req = 0; do_load_state(); }
+            if (g_ram_req) { g_ram_req = false; do_dump_ram(); }
             apply_cheats();
             net_step();
             fn_run();
@@ -942,6 +958,13 @@ Java_com_doa_ps1_RetroBridge_loadState(JNIEnv *env, jobject thiz, jint slot) {
     (void)env; (void)thiz;
     set_slot_path(slot);
     g_save_req = 2;
+}
+
+JNIEXPORT void JNICALL
+Java_com_doa_ps1_RetroBridge_dumpRam(JNIEnv *env, jobject thiz, jstring path) {
+    (void)thiz;
+    copy_jstr(env, path, g_ram_path, sizeof(g_ram_path));
+    g_ram_req = true;
 }
 
 JNIEXPORT jint JNICALL
