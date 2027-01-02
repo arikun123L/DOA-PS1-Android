@@ -143,6 +143,13 @@ static bool create_chain(void) {
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
             ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    /* MAILBOX tidak menahan emulator menunggu vsync, tempo diatur audio */
+    VkPresentModeKHR modes[8];
+    uint32_t m = 8;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surf, &m, modes);
+    for (uint32_t i = 0; i < m; i++)
+        if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) ci.presentMode = modes[i];
+    LOGE("vk: presentMode=%d", (int)ci.presentMode);
     ci.clipped = VK_TRUE;
     CHECK(vkCreateSwapchainKHR(dev, &ci, NULL, &chain));
     n = MAX_IMG;
