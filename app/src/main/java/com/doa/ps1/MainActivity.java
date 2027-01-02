@@ -200,7 +200,7 @@ public class MainActivity extends Activity {
 
     private void showMenu() {
         String[] items = {"Lanjut Main", "Setting Grafis", "Setting Aplikasi", "Reset Game",
-                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Mabar", "Simpan Log", "Keluar", "Daftar File Disc"};
+                "Pilih Ulang Folder", "Sembunyikan / Tampilkan Tombol", "Cheat", "Tekstur", "Mabar", "Simpan Log", "Keluar", "Daftar File Disc", "Ambil RAM (rangka)"};
         new AlertDialog.Builder(this)
                 .setTitle("Pause")
                 .setItems(items, (d, i) -> {
@@ -233,6 +233,8 @@ public class MainActivity extends Activity {
                         finish();
                     } else if (i == 11) {
                         DiscList.run(this);
+                    } else if (i == 12) {
+                        DiscList.dumpRam(this, bridge);
                     }
                 })
                 .show();

@@ -24,6 +24,7 @@ class RetroBridge {
     native void reset();
     native void saveState(int slot);
     native void loadState(int slot);
+    native void dumpRam(String path);
     native int takeFrameCount();
     native void stop();
     native void startNetplay(int fd, boolean host, int delay);

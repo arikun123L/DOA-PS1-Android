@@ -111,7 +111,7 @@ final class DiscList {
                 }
                 if (start < 0) throw new IOException("PS_DOA.BIN tidak ada");
                 int parts = 1, count = 0;
-                zip = openZip(a, parts);
+                zip = openZip(a, "bongkar_" + parts + ".zip");
                 long used = 0;
                 put(zip, "disc_files.txt", listing.getBytes(StandardCharsets.UTF_8));
                 try (RandomAccessFile in = new RandomAccessFile(disc, "r")) {
@@ -142,7 +142,7 @@ final class DiscList {
                         long packed = packedSize(data);
                         if (used + packed > ZIP_LIMIT && used > 0) {
                             zip.close();
-                            zip = openZip(a, ++parts);
+                            zip = openZip(a, "bongkar_" + (++parts) + ".zip");
                             used = 0;
                         }
                         put(zip, name, data);
@@ -168,6 +168,35 @@ final class DiscList {
         }).start();
     }
 
+    /** Menyimpan RAM PS1 saat ini ke ram_JAMMENITDETIK.zip di folder game. */
+    static void dumpRam(Activity a, RetroBridge bridge) {
+        File ram = new File(a.getCacheDir(), "ram.bin");
+        ram.delete();
+        bridge.dumpRam(ram.getAbsolutePath());
+        new Thread(() -> {
+            String result;
+            try {
+                // emulator menulis file setelah game berjalan lagi
+                for (int i = 0; i < 100 && !ram.exists(); i++) Thread.sleep(100);
+                if (!ram.exists()) throw new IOException("RAM tidak terbaca");
+                byte[] data = new byte[(int) ram.length()];
+                try (RandomAccessFile in = new RandomAccessFile(ram, "r")) {
+                    in.readFully(data);
+                }
+                String name = "ram_" + new java.text.SimpleDateFormat("HHmmss", Locale.ROOT)
+                        .format(new java.util.Date()) + ".zip";
+                try (ZipOutputStream zip = openZip(a, name)) {
+                    put(zip, "ram.bin", data);
+                }
+                result = name + " tersimpan di folder game";
+            } catch (Exception | OutOfMemoryError e) {
+                result = "Gagal: " + e.getMessage();
+            }
+            String msg = result;
+            a.runOnUiThread(() -> Toast.makeText(a, msg, Toast.LENGTH_LONG).show());
+        }).start();
+    }
+
     private static long packedSize(byte[] data) {
         Deflater d = new Deflater();
         d.setInput(data);
@@ -185,15 +214,14 @@ final class DiscList {
         zip.closeEntry();
     }
 
-    /** Membuat (atau menimpa) bongkar_N.zip di folder game. */
-    private static ZipOutputStream openZip(Context c, int number) throws Exception {
+    /** Membuat (atau menimpa) file zip di folder game. */
+    private static ZipOutputStream openZip(Context c, String name) throws Exception {
         String saved = c.getSharedPreferences("doa_tex", Context.MODE_PRIVATE)
                 .getString("tree", null);
         if (saved == null) throw new IOException("pilih ulang folder game dulu");
         Uri tree = Uri.parse(saved);
         ContentResolver cr = c.getContentResolver();
         String root = DocumentsContract.getTreeDocumentId(tree);
-        String name = "bongkar_" + number + ".zip";
         Uri target = null;
         try (Cursor q = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, root),
                 new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
